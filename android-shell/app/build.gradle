@@ -5,7 +5,17 @@ plugins {
 
 // 签名：CI 里通过环境变量注入 keystore（见 android-shell/README.md）；
 // 没有配置时 release 构建产出未签名 APK，debug 构建始终可直接安装测试。
+// 优先使用 SHELL_KEYSTORE_FILE（工作流已解码好的路径），否则直接从
+// SHELL_KEYSTORE_BASE64 解码到 Gradle 用户目录下的临时文件，避免把
+// 密钥写进仓库或构建产物目录。密钥内容不会打印到日志。
 def ksFile = System.getenv("SHELL_KEYSTORE_FILE")
+def ksBase64 = System.getenv("SHELL_KEYSTORE_BASE64")
+if (!ksFile && ksBase64) {
+    def decoded = new File(gradle.gradleUserHomeDir, "shell-release/shell-release.keystore")
+    decoded.parentFile.mkdirs()
+    decoded.bytes = ksBase64.replaceAll("\\s", "").decodeBase64()
+    ksFile = decoded.absolutePath
+}
 def siteUrl = (System.getenv("SHELL_SITE_URL") ?: "https://example.invalid").replaceAll('/+$', '')
 
 android {

@@ -47,3 +47,5 @@ android-shell/**/build/
 *.jks
 *.p12
 *.pfx
+# 本地生成/保存的签名材料，绝不提交
+release-signing/
