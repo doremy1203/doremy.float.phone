@@ -28,3 +28,9 @@ tools/weixin-local-assistant/config.txt
 *.ts.net.crt
 *.ts.net.key
 /public/models/world-builder/
+
+# Android 签名密钥：绝对不能提交到仓库（含其 Base64 文本）
+*.jks
+*.keystore
+*.b64.txt
+keystore/
