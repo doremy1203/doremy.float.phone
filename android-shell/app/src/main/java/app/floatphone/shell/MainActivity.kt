@@ -556,6 +556,20 @@ private fun isSupportedShareUrl(rawUrl: String): Boolean {
     return isPublicResolverHost(url.host)
 }
 
+private val trustedDeploymentHostSuffixes = setOf(
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+)
+
+private fun isTrustedDeploymentHost(host: String): Boolean {
+    val lower = host.lowercase().trimEnd('.')
+    if (lower.equals("doremy-float-phone-three.vercel.app", ignoreCase = true)) return true
+    return trustedDeploymentHostSuffixes.any { suffix ->
+        lower.endsWith("." + suffix) && lower.length > suffix.length + 1
+    }
+}
+
 private fun isTrustedShellOrigin(rawUrl: String?): Boolean {
     if (rawUrl.isNullOrBlank()) return false
     val configured = Uri.parse(SITE_URL)
@@ -570,12 +584,33 @@ private fun isTrustedShellOrigin(rawUrl: String?): Boolean {
         uri.scheme.equals("http", ignoreCase = true) -> 80
         else -> -1
     }
-    return currentScheme.equals(configuredScheme, ignoreCase = true)
+    val matchesConfigured = currentScheme.equals(configuredScheme, ignoreCase = true)
         && currentHost.equals(configuredHost, ignoreCase = true)
         && normalizedPort(current) == normalizedPort(configured)
+    if (matchesConfigured) return true
+
+    // 允许通过 HTTPS 访问与部署目标匹配的合法自建/Vercel/Netlify 域名（端口必须为 443）
+    if (currentScheme.equals("https", ignoreCase = true) && normalizedPort(current) == 443) {
+        if (isTrustedDeploymentHost(currentHost)) return true
+    }
+    return false
 }
 
 private fun isTrustedShellPage(): Boolean = isTrustedShellOrigin(trustedShellUrl)
+
+private fun trustedShellOriginRules(): Set<String> {
+    val rules = mutableSetOf<String>()
+    fun toRule(uri: Uri): String? {
+        val scheme = uri.scheme ?: return null
+        val host = uri.host ?: return null
+        val defaultPort = if (scheme.equals("https", true)) 443 else if (scheme.equals("http", true)) 80 else -1
+        val port = if (uri.port >= 0 && uri.port != defaultPort) ":${uri.port}" else ""
+        return "$scheme://$host$port"
+    }
+    toRule(Uri.parse(SITE_URL))?.let { rules.add(it) }
+    rules.add("https://doremy-float-phone-three.vercel.app")
+    return rules
+}
 
 private fun shellOriginRule(): String? {
     val uri = Uri.parse(SITE_URL)
@@ -1208,10 +1243,10 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         // Cross-origin frames can see JavascriptInterface objects, so they receive only a nonce-gated RPC endpoint.
         webView.addJavascriptInterface(SecureJavascriptBridge(ShellBridge()), "AndroidShellSecure")
         webView.addJavascriptInterface(SecureJavascriptBridge(PhoneWidgetBridge()), "PhoneWidgetSecure")
-        val originRule = shellOriginRule()
-        if (originRule != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        val originRules = trustedShellOriginRules()
+        if (originRules.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             secureBridgeDocumentStartInstalled = runCatching {
-                WebViewCompat.addDocumentStartJavaScript(webView, secureBridgeBootstrapScript(), setOf(originRule))
+                WebViewCompat.addDocumentStartJavaScript(webView, secureBridgeBootstrapScript(), originRules)
                 true
             }.getOrDefault(false)
         }
@@ -1290,7 +1325,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                 val scheme = url.scheme ?: return false
                 // 站内导航留在壳里；顶层 http(s) 外链和自定义协议交给系统
                 if (scheme == "http" || scheme == "https") {
-                    if (url.host == Uri.parse(SITE_URL).host) return false
+                    if (url.host == Uri.parse(SITE_URL).host || isTrustedShellOrigin(url.toString())) return false
                     return runCatching {
                         startActivity(Intent(Intent.ACTION_VIEW, url)); true
                     }.getOrDefault(true)
