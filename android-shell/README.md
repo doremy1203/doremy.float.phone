@@ -59,6 +59,10 @@ Android Shell 是一个原生 Android 应用外壳：使用 WebView 加载用户
 
 设置了 `SHELL_KEYSTORE_BASE64` 后，其他三项必须同时存在，否则工作流会明确失败。签名密钥应离线备份，不能提交到仓库。
 
+构建工作流会在打包前用 `keytool -certreq` 验证 keystore、别名和密钥密码；
+若其中任一项不匹配，工作流会在签名阶段前明确报错，而不会让 Debug APK 的
+打包任务因发布密钥配置错误而失败。
+
 Android 覆盖安装要求签名证书匹配。不要通过卸载旧版来解决签名冲突，除非已经确认数据备份可恢复。debug 与 release 是否能互相覆盖，取决于实际构建使用的证书；请用 `apksigner verify --print-certs` 比较证书，不要依赖文件名推断。
 
 ## 4. 推送链路说明
