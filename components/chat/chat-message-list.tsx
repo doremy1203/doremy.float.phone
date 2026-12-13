@@ -288,21 +288,32 @@ export function ChatMessageList({ onCloseApp, onOpenHistorySearch, activeSession
                 </div>
                 <div className="px-5 pt-2 flex flex-col">
                     {(() => {
-                            const contactIds = new Set(loadChatContacts().map(c => c.characterId));
+                            const rawContacts = loadChatContacts();
+                            const contactIds = new Set(rawContacts.map(c => c.characterId));
+                            const contactObjIds = new Set(rawContacts.map(c => c.id));
                             const allChars = loadCharacters();
+                            const allCharIds = new Set(allChars.map(c => c.id));
                             const keyword = listFilter.trim().toLowerCase();
                             const showMascot = mascotSettings.chatEnabled
                                 && listTab !== "group"
                                 && (!keyword || (mascotSettings.nickname || "AI助手").toLowerCase().includes(keyword));
                             const regularItems = [...sessions]
                             .filter(s => {
-                                if (!(s.isGroup || contactIds.has(s.contactId))) return false;
+                                const targetCharId = s.characterId || (allCharIds.has(s.contactId) ? s.contactId : null);
+                                const isContact = contactIds.has(s.contactId)
+                                    || contactObjIds.has(s.contactId)
+                                    || (targetCharId ? contactIds.has(targetCharId) : false);
+                                if (!s.isGroup && !isContact) {
+                                    // 容错：即使联系人表遗漏该记录，只要该私聊会话已有实际聊天消息，绝不在主页漏出会话
+                                    if (!hasSessionListContent(s.id)) return false;
+                                }
                                 if (!hasSessionListContent(s.id)) return false;
                                 if (listTab === "private" && s.isGroup) return false;
                                 if (listTab === "group" && !s.isGroup) return false;
                                 if (!keyword) return true;
                                 if (s.isGroup) return (s.groupName || "群聊").toLowerCase().includes(keyword);
-                                const name = s.alias || allChars.find(c => c.id === s.contactId)?.name || "";
+                                const char = allChars.find(c => c.id === s.contactId || (targetCharId && c.id === targetCharId));
+                                const name = s.alias || char?.name || "";
                                 return name.toLowerCase().includes(keyword);
                             })
                             .sort((a, b) => {

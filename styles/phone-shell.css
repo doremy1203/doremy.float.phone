@@ -833,9 +833,8 @@
   border-radius: var(--dock-radius, 32px);
   border: var(--dock-border, none);
   background: var(--c-home-glass);
-  /* 底板高度：图标(58px)在此高度内垂直居中，上下留白 = (高度-58)/2。
-     78→92 让上下各约 10px 增至约 17px，不再挤。可由主题 --dock-height 覆盖。 */
-  min-height: var(--dock-height, 92px);
+  /* 底板高度：在小屏/WebView 视口下避免过度占据高度顶挤网格，自适应收紧 */
+  min-height: var(--dock-height, clamp(76px, 10.5vh, 88px));
   /* 上下 0 内边距 + 网格居中：图标在胶囊内几何对称（旧值 10px/5px 造成图标偏下） */
   padding: 0;
   display: grid;

@@ -174,55 +174,73 @@ async function downloadFileInternal(blob: Blob, filename: string, options: Downl
             : destination === "audio"
                 ? `已保存到音乐库（Music/小手机）：${filename}`
                 : `已保存到系统下载目录：${filename}`;
+        let nativeSaved = false;
+        let nativeErrorReason = "";
+        const triggerBrowserFallback = (reasonNotice: string) => {
+            try {
+                anchorDownload();
+                emitDownloadNotice("info", `${reasonNotice}已触发浏览器常规下载兜底：${filename}`);
+            } catch (fallbackError) {
+                emitDownloadNotice("error", `${filename} 保存与兜底下载均失败：${fallbackError instanceof Error ? fallbackError.message : "浏览器拒绝了下载请求"}`);
+            } finally {
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }
+        };
+
         if (destination !== "file" && shell.saveBase64Media) {
             try {
                 if (blob.size > 12 * 1024 * 1024) {
-                    emitDownloadNotice("error", `${filename} 保存失败：文件超过 12MB，无法直接写入相册/音乐库。`);
-                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    triggerBrowserFallback("文件超过 12MB，无法直接写入系统媒体库；");
                     return;
                 }
                 const base64 = await blobToBase64(blob);
                 if (shell.saveBase64Media(filename, base64, destination)) {
+                    nativeSaved = true;
                     emitDownloadNotice("success", savedNotice);
                     setTimeout(() => URL.revokeObjectURL(url), 1000);
                     return;
                 }
-                emitDownloadNotice("error", `${filename} 保存失败：Android 原生保存接口返回失败，请检查存储空间和文件权限。`);
+                nativeErrorReason = "Android 原生保存接口返回失败";
             } catch (error) {
-                emitDownloadNotice("error", `${filename} 保存失败：${error instanceof Error ? error.message : "读取或写入文件时发生错误"}`);
+                nativeErrorReason = error instanceof Error ? error.message : "读取或写入文件时发生错误";
             }
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            triggerBrowserFallback(`原生媒体保存未完成（${nativeErrorReason}），`);
             return;
         }
+
         if (!shell.saveBase64File) {
-            emitDownloadNotice("error", `${filename} 保存失败：当前 APK 没有文件保存能力，请更新到包含下载桥的版本。`);
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            triggerBrowserFallback("当前 APK 未暴露文件保存能力，");
             return;
         }
+
         try {
             // 优先分块：备份动辄几百 MB，整块 base64 会直接把 WebView 堆撑爆。
             if (await saveBlobInChunks(blob, filename, shell)) {
+                nativeSaved = true;
                 emitDownloadNotice("success", savedNotice);
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
                 return;
             }
             if (blob.size > 8 * 1024 * 1024) {
-                emitDownloadNotice("error", `${filename} 保存失败：当前 APK 不支持大文件分块写入，请更新 APK 后重试。`);
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                triggerBrowserFallback("当前 APK 不支持大文件分块写入，");
                 return;
             }
             const base64 = await blobToBase64(blob);
             if (shell.saveBase64File(filename, base64)) {
+                nativeSaved = true;
                 emitDownloadNotice("success", savedNotice);
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
                 return;
             }
-            emitDownloadNotice("error", `${filename} 保存失败：Android 原生保存接口返回失败，请检查存储空间和文件权限。`);
+            nativeErrorReason = "Android 原生保存接口返回失败";
         } catch (error) {
-            emitDownloadNotice("error", `${filename} 保存失败：${error instanceof Error ? error.message : "读取或写入文件时发生错误"}`);
+            nativeErrorReason = error instanceof Error ? error.message : "读取或写入文件时发生错误";
         }
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        return;
+
+        if (!nativeSaved) {
+            triggerBrowserFallback(`原生文件桥未完成写入（${nativeErrorReason || "桥调用被拒绝"}），`);
+            return;
+        }
     }
 
     try {
