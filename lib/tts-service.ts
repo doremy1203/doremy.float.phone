@@ -230,6 +230,7 @@ async function synthesizeFishAudio(text: string, config: VoiceApiConfig): Promis
             text,
             format: config.outputFormat || "mp3",
             voiceId: config.defaultVoice || "",
+            model: config.model || "s2.1-pro",
             ...(typeof config.speechSpeed === "number" ? { speed: config.speechSpeed } : {}),
         }),
     });

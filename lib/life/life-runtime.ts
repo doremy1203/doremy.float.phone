@@ -850,6 +850,11 @@ function planSpontaneousDeviation(input: {
   const { state, actor, slot, now } = input;
   // 只有角色（不是玩家）会「临时起意」，且必须存在正在执行的日程时段。
   if (!actor || actor.ownerType !== "character" || !slot) return undefined;
+  // Sleep/rest blocks are protected: spontaneous outings during these slots
+  // make characters wander around in the middle of the night.
+  const sleepSlot = /睡眠|睡觉|睡着|入睡|午休|休息|就寝/.test(slot.title || "")
+    || /sleep|rest|nap/i.test(String(slot.kind || ""));
+  if (sleepSlot) return undefined;
   if (state.settings?.enableSpontaneousDeviation === false) return undefined;
   const dailyLimit = resolveDeviationDailyLimit(state.settings);
   if (dailyLimit <= 0) return undefined;

@@ -4,8 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -38,12 +40,52 @@ class CallControlService : AccessibilityService() {
         @Volatile
         var connected: Boolean = false
             private set
+        @Volatile
+        private var instance: CallControlService? = null
         private const val PREFS = "native_background_perception"
         private const val QUEUE_KEY = "pending_events"
         private const val CURRENT_PACKAGE_KEY = "current_package"
         private const val DWELL_START_KEY = "dwell_start_at"
         private const val REPORTED_PACKAGE_KEY = "reported_package"
         private const val CHECK_INTERVAL_MS = 15_000L
+
+        /**
+         * Feed a native perception event (battery/charging/network) through the same
+         * path as usage events: execute non-AI rules natively now, and queue AI
+         * rules for the personal cloud so the character can reply with the app
+         * closed. Without the accessibility service there is no uploader, so fall
+         * back to the local-only capture (non-AI rules still run).
+         */
+        fun enqueueExternalEvent(context: Context, type: String, payload: String, eventId: String) {
+            val app = context.applicationContext
+            val instantLocal = NativeRealityBridge.isInstantLocalSignal(type)
+            // Two native paths can observe the same power/screen transition (manifest
+            // receiver + realtime monitor / dynamic receiver). Collapse them before
+            // rule cooldowns so the user does not get a double reaction. Notifications
+            // have their own key+content dedupe and must not collapse separate messages.
+            if (instantLocal && type != "收到通知") {
+                val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val key = "last_instant_" + type
+                val now = System.currentTimeMillis()
+                if (now - prefs.getLong(key, 0L) < 1_200L) return
+                prefs.edit().putLong(key, now).apply()
+            }
+            val service = instance
+            if (service == null) {
+                runCatching { NativeRealityBridge.capture(app, type, payload, eventId, instantLocal = instantLocal) }
+                if (MainActivity.isForeground && ShellBus.isWebAlive()) {
+                    ShellBus.dispatchOverlayEvent("realityBridge")
+                }
+                return
+            }
+            val event = JSONObject()
+                .put("id", eventId)
+                .put("type", type)
+                .put("payload", payload)
+                .put("createdAt", System.currentTimeMillis())
+            runCatching { service.enqueueEvent(event) }
+                .onFailure { NativeRealityBridge.capture(app, type, payload, eventId, instantLocal = instantLocal) }
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -66,6 +108,7 @@ class CallControlService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         connected = true
         ScreenshotBridge.attach(this)
         ShellBus.dispatchOverlayEvent("accessibility", JSONObject().put("connected", true))
@@ -73,9 +116,15 @@ class CallControlService : AccessibilityService() {
         // 恢复上次计时基准。若进程中断期间系统也重启了服务，仍能继续判断；
         // 下次收到应用切换事件会重新建立准确基准。
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // 服务重连（安装更新/重启/权限重开）后重新评估一次当天使用时长，
+        // 否则旧的 usageSignalTiers 会把已经超时的应用挡到下一个 60 分钟档位。
+        prefs.edit().remove("usageSignalTiers").remove("usageSignalDate").apply()
+        NativeRealityBridge.clearUsageEventHistory(applicationContext)
+        PlayfulAppLockService.ensureRunning(applicationContext)
         currentPackage = prefs.getString(CURRENT_PACKAGE_KEY, "").orEmpty()
         dwellStartAt = prefs.getLong(DWELL_START_KEY, 0L)
         reportedPackage = prefs.getString(REPORTED_PACKAGE_KEY, "").orEmpty()
+        registerScreenReceiver()
         handler.removeCallbacks(dwellTicker)
         handler.post(dwellTicker)
     }
@@ -83,6 +132,39 @@ class CallControlService : AccessibilityService() {
     @Volatile private var currentPackage: String = ""
     @Volatile private var dwellStartAt: Long = 0L
     @Volatile private var reportedPackage: String = ""
+    private var screenReceiverRegistered = false
+
+    /** Screen/interactive changes are event-driven; no polling is involved. */
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val type = when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> "屏幕点亮"
+                Intent.ACTION_SCREEN_OFF -> "屏幕熄灭"
+                Intent.ACTION_USER_PRESENT -> "解锁手机"
+                else -> return
+            }
+            val now = System.currentTimeMillis()
+            val eventId = "native_screen_${type.hashCode()}_$now"
+            enqueueExternalEvent(applicationContext, type, "", eventId)
+        }
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenReceiver, filter)
+            }
+            screenReceiverRegistered = true
+        }
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val ev = event ?: return
@@ -91,6 +173,8 @@ class CallControlService : AccessibilityService() {
         if (pkg.isEmpty()) return
 
         updateForegroundPackage(pkg)
+        // 应用一打开就立即检查是否已满足锁机/使用时长条件，不再等 15/60 秒轮询。
+        checkUsageThresholds(force = true, onlyPackage = pkg)
         // 原有网页感知与其他壳功能继续收到前台应用变化事件。
         ShellBus.dispatchOverlayEvent("foregroundApp", JSONObject().put("package", pkg))
     }
@@ -105,6 +189,8 @@ class CallControlService : AccessibilityService() {
             .putLong(DWELL_START_KEY, dwellStartAt)
             .putString(REPORTED_PACKAGE_KEY, "")
             .apply()
+        // 前台切换事件已经到了，直接通知应用锁服务判断，不再等它下一次轮询。
+        PlayfulAppLockService.notifyForeground(currentPackage)
     }
 
     private fun checkDwellThreshold() {
@@ -137,10 +223,11 @@ class CallControlService : AccessibilityService() {
         showReturnToStudyNotification(label, "已连续使用 ${thresholdMinutes} 分钟", prefs)
     }
 
-    /** 每分钟检查系统当天累计使用时长，处理「抖音今天累计超过 N 分钟」规则。 */
-    private fun checkUsageThresholds() {
+    /** 检查系统当天累计使用时长，处理「应用用太久」规则。
+     *  force=true 时忽略 60 秒节流，只检查刚切到前台的应用（打开应用立即判断）。 */
+    private fun checkUsageThresholds(force: Boolean = false, onlyPackage: String? = null) {
         val now = System.currentTimeMillis()
-        if (now - lastUsageCheckAt < 60_000L) return
+        if (!force && now - lastUsageCheckAt < 60_000L) return
         lastUsageCheckAt = now
 
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -164,6 +251,7 @@ class CallControlService : AccessibilityService() {
             val label = entry.optString("label").ifBlank { pkg }
             val minutes = entry.optInt("minutes", 0)
             if (pkg.isBlank() || minutes <= 0) continue
+            if (onlyPackage != null && pkg != onlyPackage) continue
 
             var threshold = defaultThreshold
             for (j in 0 until overrides.length()) {
@@ -256,8 +344,33 @@ class CallControlService : AccessibilityService() {
         runCatching { manager.notify(42_013, notification) }
     }
 
-    private fun enqueueEvent(event: JSONObject) {
+    internal fun enqueueEvent(event: JSONObject) {
         val id = event.optString("id")
+        val type = event.optString("type")
+        val payload = event.optString("payload")
+        val instantLocal = NativeRealityBridge.isInstantLocalSignal(type)
+        // 先在本机判定是否真的需要 AI。纯设备动作/预设离线回复不再上传 Supabase；
+        // 只有用户配置了 AI 生成或要求角色生成回复的规则，才进入云端队列。
+        val requiresCloudAI = runCatching {
+            NativeRealityBridge.requiresCloudAI(applicationContext, type, payload)
+        }.getOrDefault(false)
+        runCatching {
+            NativeRealityBridge.capture(applicationContext, type, payload, id, instantLocal = instantLocal)
+        }
+        // State-change signals always finish locally. Foreground AI turns are handled
+        // by the WebView's direct model call; sending them to the cloud as well caused
+        // both a duplicate and a visible delay when the cloud was unstable.
+        if (instantLocal) {
+            if (MainActivity.isForeground && ShellBus.isWebAlive()) {
+                ShellBus.dispatchOverlayEvent("realityBridge")
+            }
+            return
+        }
+        if (requiresCloudAI && MainActivity.isForeground) {
+            if (ShellBus.isWebAlive()) ShellBus.dispatchOverlayEvent("realityBridge")
+            return
+        }
+        if (!requiresCloudAI) return
         synchronized(pendingLock) {
             val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val queue = try { JSONArray(prefs.getString(QUEUE_KEY, "[]") ?: "[]") } catch (_: Throwable) { JSONArray() }
@@ -312,11 +425,25 @@ class CallControlService : AccessibilityService() {
     private fun deliverCloudThenFallback(event: JSONObject): Boolean {
         val id = event.optString("id").trim()
         if (id.isBlank()) return false
+        // While the page is alive, the WebView replay owns AI rules and calls the
+        // configured model directly. Do not post to the cloud or write a fallback
+        // receipt that would suppress that local reply.
+        if (MainActivity.isForeground) {
+            if (ShellBus.isWebAlive()) ShellBus.dispatchOverlayEvent("realityBridge")
+            return true
+        }
         val cloudAccepted = postBridgeEvent(event)
         if (cloudAccepted) {
             // Realtime push normally arrives quickly. Do not hold the native queue for minutes.
             repeat(6) {
-                if (hasPostedBridgeReceipt(id)) return true
+                if (hasPostedBridgeReceipt(id)) {
+                    NativeRealityBridge.markCloudDelivered(
+                        applicationContext,
+                        event.optString("type"),
+                        event.optString("payload"),
+                    )
+                    return true
+                }
                 try { Thread.sleep(1_500L) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return false }
             }
         }
@@ -406,7 +533,12 @@ class CallControlService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         connected = false
+        if (screenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenReceiver) }
+            screenReceiverRegistered = false
+        }
         handler.removeCallbacks(dwellTicker)
         ScreenshotBridge.attach(null)
         super.onDestroy()

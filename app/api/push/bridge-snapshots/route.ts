@@ -23,8 +23,10 @@ export async function POST(request: Request) {
       deleteRuleIds?: unknown;
     };
 
+    // The cloud life evaluator is paused. Ignore its large seven-day snapshot
+    // even when an older shell still posts it; all other bridge snapshots remain.
     const deleteIds = Array.isArray(body.deleteRuleIds)
-      ? body.deleteRuleIds.filter((id): id is string => typeof id === "string" && id.length > 0).slice(0, 100)
+      ? body.deleteRuleIds.filter((id): id is string => typeof id === "string" && id.length > 0 && id !== "life-schedule").slice(0, 100)
       : [];
     for (const ruleId of deleteIds) {
       await supabaseRestFetch(
@@ -33,7 +35,9 @@ export async function POST(request: Request) {
       );
     }
 
-    const snapshots = Array.isArray(body.snapshots) ? body.snapshots.slice(0, 30) : [];
+    const snapshots = Array.isArray(body.snapshots)
+      ? body.snapshots.filter(snapshot => cleanAccountText(snapshot.ruleId, 100) !== "life-schedule").slice(0, 30)
+      : [];
     const payloadKey = snapshots.length > 0 ? await getOrCreatePushPayloadKey() : "";
     for (const snapshot of snapshots) {
       const ruleId = cleanAccountText(snapshot.ruleId, 100);

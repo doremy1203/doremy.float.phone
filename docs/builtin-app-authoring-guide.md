@@ -8,7 +8,6 @@
 > 相关文档：
 > - [自定义 App → 内置 App 转换指南](./custom-app-to-builtin-porting-guide.md)
 > - [自定义 App 通话音频接入](./custom-app-call-audio.md)
-> - [角色陪伴专注内置化迁移方案](./focus-companion-builtin-migration-plan.md)
 
 ## 0. 先分清两种“应用”
 

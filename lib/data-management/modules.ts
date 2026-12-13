@@ -230,9 +230,60 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     ],
   },
   {
+    id: "memo",
+    label: "备忘录",
+    description: "备忘录档案盒、笔记正文、待办、标签与归档状态",
+    variant: "teal",
+    critical: true,
+    sources: [
+      { type: "indexeddb", dbName: "floatphone-memo-archive-v1", label: "备忘录数据库" },
+      {
+        type: "localStorage",
+        label: "备忘录时间线与偏好",
+        prefixes: ["memo-archive-"],
+      },
+    ],
+  },
+  {
+    id: "life",
+    label: "生活系统",
+    description: "生活场景状态、现场描述、日程、已发生记录与观测状态",
+    variant: "teal",
+    critical: true,
+    sources: [
+      {
+        type: "kv",
+        label: "生活系统状态",
+        keys: [
+          "ai_phone_virtual_life_state_v1",
+          "ai_phone_life_observation_v1",
+        ],
+      },
+      {
+        type: "localStorage",
+        label: "生活系统界面状态",
+        keys: ["life:last-viewed-location"],
+      },
+    ],
+  },
+  {
+    id: "wallet",
+    label: "钱包",
+    description: "钱包余额、收支记录与账户状态",
+    variant: "teal",
+    critical: true,
+    sources: [
+      {
+        type: "kv",
+        label: "钱包状态",
+        keys: ["ai_phone_wallet_state_v1"],
+      },
+    ],
+  },
+  {
     id: "apps",
     label: "内容应用",
-    description: "日历、日记、购物、余额、阅读、音乐、经期记录与应用偏好",
+    description: "日历、日记、购物、阅读、音乐、经期记录与应用偏好",
     variant: "teal",
     large: true,
     sources: [
@@ -253,7 +304,6 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_diary_entry_font_asset_v1",
           "ai_phone_diary_entry_font_scale_v1",
           "ai_phone_shopping_state_v1",
-          "ai_phone_wallet_state_v1",
           "ai_phone_reading_interaction_config_v1",
           "ai_phone_reading_appearance_v1",
           "ai_phone_menstrual_config_v1",

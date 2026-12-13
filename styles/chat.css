@@ -1232,6 +1232,36 @@
   overflow: visible;
 }
 
+/* ── 折叠起来的连续系统条目（桌宠互动留痕等）：一条横条 + 展开后的列表 ── */
+.chat-system-notes-toggle {
+  appearance: none;
+  border: none;
+  /* Only the typeface is taken from the chat; the size stays the small system-note one. */
+  font-family: inherit;
+  line-height: inherit;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 90%;
+  white-space: nowrap;
+  text-align: left;
+}
+.chat-system-notes-toggle > .chat-system-notes-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.8;
+}
+.chat-system-notes-members {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0 2px 10px;
+  margin-left: 12px;
+  border-left: 2px solid rgba(0,0,0,0.08);
+}
+
 .chat-blacklist-event {
   max-width: min(90%, 360px);
   white-space: normal;

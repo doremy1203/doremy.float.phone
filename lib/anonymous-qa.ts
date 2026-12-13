@@ -82,6 +82,114 @@ export function loadAnonymousQa(): AnonymousQaQuestion[] {
 export function loadPublicAnonymousQa(): AnonymousQaQuestion[] {
     return loadAnonymousQa();
 }
+function parseJsonLoose(raw: string): unknown {
+    const first = raw.indexOf("{");
+    const last = raw.lastIndexOf("}");
+    if (first < 0 || last <= first) return null;
+    try {
+        return JSON.parse(raw.slice(first, last + 1));
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 随机生成一批匿名路人提问（默认 5 条）：一次模型调用产出全部问题，
+ * 目标角色随机分布，问题贴合角色人设；写进公共提问箱并触发对应角色回应。
+ * 这是「刷新」按钮的生成入口——用户不手写问题，也想看到路人七嘴八舌。
+ */
+export async function generateRandomAnonymousQuestions(count = 5): Promise<{ created: AnonymousQaQuestion[]; skipped?: string }> {
+    const safeCount = Math.max(1, Math.min(10, Math.floor(count) || 5));
+    const characters = loadCharacters();
+    if (!characters.length) return { created: [], skipped: "no_characters" };
+    const roster = characters.slice(0, 8).map(character =>
+        "- " + character.name + "：" + String(character.persona || character.personality || "").replace(/\s+/g, " ").slice(0, 120)
+    ).join("\n");
+    const existing = loadAnonymousQa()
+        .slice(0, 8)
+        .map(item => "· " + item.question)
+        .join("\n");
+    const { simpleLLMCall } = await import("./api-helpers");
+    const { resolveAuxiliaryApiConfig, loadApiConfigs } = await import("./settings-storage");
+    const config = resolveAuxiliaryApiConfig("qaApiConfigId") ?? loadApiConfigs()[0];
+    if (!config) return { created: [], skipped: "no_api" };
+    const pairs = Array.from({ length: safeCount }, () => {
+        const target = characters[Math.floor(Math.random() * characters.length)];
+        const askers = characters.filter(character => character.id !== target.id);
+        const asker = askers.length ? askers[Math.floor(Math.random() * askers.length)] : null;
+        return { target, asker };
+    });
+    const pairLines = pairs
+        .map((pair, index) => (index + 1) + ". " + (pair.asker?.name || "匿名用户") + " → " + pair.target.name)
+        .join("\n");
+    const system = "你是匿名提问箱的角色互问生成器。只输出严格 JSON 对象：{\"questions\":[\"问题1\",\"问题2\"]}。不要解释、不要 markdown。";
+    const user = [
+        "为下面每一对角色各写一条匿名提问：左边提问者，右边收件者。",
+        "要求：每条 15—60 字，口语化、有八卦或关心味道，贴合两人的身份与关系；按顺序对应，不要漏；不要和已有问题重复。",
+        "角色对：",
+        pairLines,
+        existing ? "已有问题（避免重复）：\n" + existing : "",
+        "只输出严格 JSON：{\"questions\":[...]}，数组长度必须正好 " + safeCount + "，不要输出解释。",
+    ].filter(Boolean).join("\n\n");
+    const questions: string[] = [];
+    for (let attempt = 0; attempt < 2 && questions.length < safeCount; attempt += 1) {
+        try {
+            const result = await simpleLLMCall(config, [
+                { role: "system", content: system },
+                { role: "user", content: user + (attempt ? "\n\n上次数量不够，请补齐到 " + safeCount + " 条，只返回 JSON。" : "") },
+            ], { temperature: 0.9, max_tokens: 1400 });
+            const parsed = parseJsonLoose(String(result.content ?? "")) as { questions?: unknown } | null;
+            const rows = Array.isArray(parsed?.questions) ? parsed!.questions : [];
+            for (const row of rows) {
+                const text = String(row || "").trim().slice(0, 500);
+                if (text && !questions.includes(text)) questions.push(text);
+            }
+        } catch { /* 再试一次 */ }
+    }
+    if (!questions.length) return { created: [], skipped: "llm_failed" };
+    // 模型偶尔少写：按本地角色对补齐，保证一次刷新至少出 5 条。
+    const fallbackQuestions = [
+        "最近过得怎么样？有什么想说的吗？",
+        "好久没听你提自己的事了，最近还好吗？",
+        "如果最近有一件事想让人知道，会是什么？",
+        "你最近一次真心笑是什么时候？",
+        "有没有什么一直没机会说出口的话？",
+    ];
+    while (questions.length < safeCount) {
+        questions.push(fallbackQuestions[questions.length % fallbackQuestions.length]);
+    }
+    const created: AnonymousQaQuestion[] = [];
+    for (let index = 0; index < safeCount; index += 1) {
+        const question = questions[index];
+        const pair = pairs[index];
+        if (!question || !pair) continue;
+        try {
+            created.push(askAnonymousQuestion(pair.asker
+                ? {
+                    askerType: "character",
+                    askerId: pair.asker.id,
+                    targetType: "character",
+                    targetId: pair.target.id,
+                    question,
+                    audience: "public",
+                    revealIdentity: false,
+                }
+                : {
+                    // 只有一个角色时没有角色互问，退回用户提问。
+                    askerType: "user",
+                    askerId: "user",
+                    targetType: "character",
+                    targetId: pair.target.id,
+                    question,
+                    audience: "public",
+                    revealIdentity: false,
+                }));
+        } catch { /* 单条失败不拖累整批 */ }
+    }
+    return { created };
+    return { created };
+}
+
 export function askAnonymousQuestion(input: {
     askerType: "user" | "character";
     askerId: string;

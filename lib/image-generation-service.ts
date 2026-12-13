@@ -1,6 +1,6 @@
 import type { ImageGenerationSettings, NovelAiPreset } from "./settings-types";
 import { loadBindingConfig, loadImageGenerationSettings, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
-import { applyImageGenerationBinding } from "./image-generation-binding";
+import { applyImageGenerationBinding, getActiveImageGenerationBindingId } from "./image-generation-binding";
 import JSZip from "jszip";
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { loadCharacters } from "./character-storage";
@@ -805,6 +805,23 @@ function descriptionExplicitlyIncludesPlayer(description: string): boolean {
 
 const DEFAULT_IDENTITY_FACE_CROP = { x: 0.27, y: 0.12, size: 0.46 };
 
+/** 绑定到的方案可能没有填 Key/Base URL（例如全局绑定了未配置的 NovelAI）。
+ *  这种“看起来绑了、实际发不出去”的配置会让生图直接返回 null；这里判断能否真正调用。 */
+function hasUsableImageSettings(settings: ImageGenerationSettings): boolean {
+  if (settings.provider === "novelai") return Boolean(settings.novelai?.apiKey?.trim());
+  const preset = settings.openaiPresets?.find(item => item.id === settings.activeOpenAiPresetId)
+    || settings.openaiPresets?.[0];
+  const resolved = preset ? { ...settings, ...preset } : settings;
+  return Boolean(resolved.apiKey?.trim() && resolved.baseUrl?.trim() && resolved.model?.trim());
+}
+
+function firstUsableOpenAiBindingId(settings: ImageGenerationSettings): string | undefined {
+  const preset = settings.openaiPresets?.find(item =>
+    Boolean(item.apiKey?.trim() && item.baseUrl?.trim() && item.model?.trim()),
+  );
+  return preset ? `openai:${preset.id}` : undefined;
+}
+
 async function generateImageFromConfiguredApiInternal(params: {
   description: string;
   characterId?: string;
@@ -826,12 +843,20 @@ async function generateImageFromConfiguredApiInternal(params: {
 }): Promise<ImageGenerationResult | null> {
   const storedSettings = params.settings ?? loadImageGenerationSettings();
   // 显式传入 settings 的配置测试/工具调用保持原样；正常业务调用才读取绑定。
-  const settings = params.settings
+  let settings = params.settings
     ? storedSettings
     : applyImageGenerationBinding(
         storedSettings,
         resolveBinding(loadBindingConfig(), params.characterId, params.appId).imageConfigId,
       );
+  // 绑定可能指向一个没填 Key 的方案（实测全局绑定 NovelAI 但没填 Key，生活生图会静默返回 null）。
+  // 先尝试当前启用方案；仍不可用就退到任意一个配置完整的 OpenAI 方案，避免“模型没问题却生不出图”。
+  if (!params.settings && !hasUsableImageSettings(settings)) {
+    const active = applyImageGenerationBinding(storedSettings, getActiveImageGenerationBindingId(storedSettings));
+    settings = hasUsableImageSettings(active)
+      ? active
+      : applyImageGenerationBinding(storedSettings, firstUsableOpenAiBindingId(storedSettings));
+  }
   if (!settings.enabled) return null;
 
   const description = params.description.trim();

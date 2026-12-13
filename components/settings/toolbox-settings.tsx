@@ -27,6 +27,8 @@ import {
     CALENDAR_MANAGEMENT_CAPABILITY_ID,
     AGENT_COMPUTER_CAPABILITY_ID,
     LOCAL_DATA_LIBRARY_CAPABILITY_ID,
+    LOCAL_MUSIC_CAPABILITY_ID,
+    getBuiltinInternalCapabilityDescription,
     loadInternalCapabilities,
     saveInternalCapabilities,
     MUSIC_CONTROL_CAPABILITY_ID,
@@ -34,6 +36,7 @@ import {
     TOOLBOX_MANAGEMENT_CAPABILITY_ID,
 } from "@/lib/internal-capability-storage";
 import { discoverMcpTools, startMcpOAuth, testBuiltinSearchConnection } from "@/lib/tool-executor";
+import { SEARCH_PROVIDERS, normalizeSearchProvider, searchEndpoint, searchProviderMeta } from "@/lib/search-providers";
 import { getMaxToolRounds, loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import { SettingsContext } from "@/components/phone-settings-app";
 import { Toggle, Input, Textarea, Select } from "@/components/ui/form";
@@ -208,6 +211,12 @@ export function ToolboxSettings() {
         persistInternal(internalCapabilities.map(item => item.id === id ? { ...item, ...updates, updatedAt: Date.now() } : item));
     }
 
+    function resetInternalCapabilityDescription(id: string) {
+        const builtin = getBuiltinInternalCapabilityDescription(id);
+        if (builtin === null) return;
+        updateInternalCapability(id, { description: builtin, descriptionCustomized: false });
+    }
+
     async function updateCustomAppToolEnabled(tool: CustomAppToolEntry, enabled: boolean) {
         const now = new Date().toISOString();
         const nextApps = loadInstalledCustomApps().map(app => {
@@ -261,16 +270,19 @@ export function ToolboxSettings() {
     }
 
     function defaultInternalMode(id: string): InternalCapabilityConfig["mode"] {
-        return id === NOTE_WALL_CAPABILITY_ID || id === MUSIC_CONTROL_CAPABILITY_ID || id === CALENDAR_MANAGEMENT_CAPABILITY_ID || id === LOCAL_DATA_LIBRARY_CAPABILITY_ID || id === TOOLBOX_MANAGEMENT_CAPABILITY_ID ? "auto" : "confirm";
+        return id === NOTE_WALL_CAPABILITY_ID || id === MUSIC_CONTROL_CAPABILITY_ID || id === LOCAL_MUSIC_CAPABILITY_ID || id === CALENDAR_MANAGEMENT_CAPABILITY_ID || id === LOCAL_DATA_LIBRARY_CAPABILITY_ID || id === TOOLBOX_MANAGEMENT_CAPABILITY_ID ? "auto" : "confirm";
     }
 
     function isAutoOnlyInternalCapability(id: string): boolean {
-        return id === NOTE_WALL_CAPABILITY_ID || id === MUSIC_CONTROL_CAPABILITY_ID || id === CALENDAR_MANAGEMENT_CAPABILITY_ID || id === LOCAL_DATA_LIBRARY_CAPABILITY_ID || id === TOOLBOX_MANAGEMENT_CAPABILITY_ID;
+        return id === NOTE_WALL_CAPABILITY_ID || id === MUSIC_CONTROL_CAPABILITY_ID || id === LOCAL_MUSIC_CAPABILITY_ID || id === CALENDAR_MANAGEMENT_CAPABILITY_ID || id === LOCAL_DATA_LIBRARY_CAPABILITY_ID || id === TOOLBOX_MANAGEMENT_CAPABILITY_ID;
     }
 
     function getAutoOnlyCapabilityDetail(id: string): string {
         if (id === MUSIC_CONTROL_CAPABILITY_ID) {
             return "网易云音乐开启后，角色可以通过工具读取你的本地歌单、网易云歌单、歌单歌曲和当前播放列表，并执行加入播放列表、查看当前歌曲、切换歌曲等播放操作。";
+        }
+        if (id === LOCAL_MUSIC_CAPABILITY_ID) {
+            return "手机本地音乐开启后，角色可以在你真实手机的本地音频里按歌名/歌手搜索并播放、暂停、切歌；本地没有时可拉起 QQ 音乐或系统播放器搜索。与网易云音乐开关相互独立。";
         }
         if (id === NOTE_WALL_CAPABILITY_ID) {
             return "便签墙开启后，角色可以通过工具向公共便签墙写入便签，用来留下留言、记录想法或把聊天中的内容整理成可回看的便签。";
@@ -1299,11 +1311,15 @@ export function ToolboxSettings() {
                 const title = editRest.builtIn ? editRest.name : (isNewRest ? "添加工具" : "编辑工具");
                 if (editRest.builtIn) {
                     const isSearchTool = editRest.id === "builtin_search";
-                    const searchProvider = editRest.fixedParams?.provider === "tavily" ? "tavily" : "deepseek";
+                    const searchProvider = normalizeSearchProvider(editRest.fixedParams?.provider);
+                    const searchMeta = searchProviderMeta(searchProvider);
+                    const searchBaseUrl = String(editRest.fixedParams?.base_url || "");
+                    const canTestSearch = Boolean(String(editRest.fixedParams?.api_key || "").trim() || searchMeta.keyOptional)
+                        && (!searchMeta.needsBaseUrl || Boolean(searchBaseUrl.trim()));
                     const testSearchConnection = async () => {
                         setSearchTestState({ loading: true });
                         try {
-                            const result = await testBuiltinSearchConnection(searchProvider, String(editRest.fixedParams?.api_key || ""));
+                            const result = await testBuiltinSearchConnection(searchProvider, String(editRest.fixedParams?.api_key || ""), searchBaseUrl);
                             setSearchTestState({ loading: false, message: result.message });
                         } catch (error) {
                             setSearchTestState({ loading: false, error: true, message: error instanceof Error ? error.message : String(error) });
@@ -1317,28 +1333,45 @@ export function ToolboxSettings() {
                                 {isSearchTool && (
                                     <div className="flex flex-col gap-1">
                                         <label className="menu-desc ml-1">搜索服务</label>
-                                        <Select value={searchProvider} onChange={e => setR({ fixedParams: { ...editRest.fixedParams, provider: e.target.value } })}>
-                                            <option value="deepseek">DeepSeek Search</option>
-                                            <option value="tavily">Tavily</option>
+                                        <Select value={searchProvider} onChange={e => {
+                                            const provider = normalizeSearchProvider(e.target.value);
+                                            setR({
+                                                endpoint: searchEndpoint(provider, String(editRest.fixedParams?.base_url || "")),
+                                                method: provider === "brave" || provider === "searxng" ? "GET" : "POST",
+                                                fixedParams: { ...editRest.fixedParams, provider },
+                                            });
+                                        }}>
+                                            {SEARCH_PROVIDERS.map(provider => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
                                         </Select>
+                                    </div>
+                                )}
+                                {isSearchTool && searchMeta.needsBaseUrl && (
+                                    <div className="flex flex-col gap-1">
+                                        <label className="menu-desc ml-1">SearXNG Base URL</label>
+                                        <Input value={searchBaseUrl} placeholder="https://search.example.com"
+                                            onChange={e => setR({
+                                                endpoint: searchEndpoint("searxng", e.target.value),
+                                                method: "GET",
+                                                fixedParams: { ...editRest.fixedParams, base_url: e.target.value },
+                                            })} />
+                                        <span className="menu-desc ml-1">实例需要开启 JSON 输出；建议用自己部署的 HTTPS 地址。</span>
                                     </div>
                                 )}
                                 {apiKeyField && (
                                     <div className="flex flex-col gap-1">
-                                        <label className="menu-desc ml-1">{isSearchTool ? (searchProvider === "deepseek" ? "DeepSeek API Key" : "Tavily API Key") : "API Key"}</label>
-                                        <Input type="password" value={editRest.fixedParams?.[apiKeyField] ?? ""} placeholder="填入你的 API Key"
+                                        <label className="menu-desc ml-1">{isSearchTool ? searchMeta.keyLabel : "API Key"}</label>
+                                        <Input type="password" value={editRest.fixedParams?.[apiKeyField] ?? ""} placeholder={searchMeta.keyOptional ? "公共实例可留空" : "填入你的 API Key"}
                                             onChange={e => setR({ fixedParams: { ...editRest.fixedParams, [apiKeyField]: e.target.value } })} />
                                         <span className="menu-desc ml-1">
                                             {editRest.id === "builtin_weather" && "去 WeatherAPI 注册获取"}
-                                            {isSearchTool && searchProvider === "deepseek" && "使用 DeepSeek 开放平台 API Key；搜索请求通过站点代理发送，避免浏览器跨域限制。"}
-                                            {isSearchTool && searchProvider === "tavily" && "使用 Tavily API Key。"}
+                                            {isSearchTool && searchMeta.hint}
                                         </span>
                                     </div>
                                 )}
                                 {isSearchTool ? (
                                     <div className="flex flex-col gap-2">
                                         <span className="menu-desc">搜索通过站点代理请求，API Key 不会发送给模型。</span>
-                                        <button type="button" className="ui-secondary-btn self-start" disabled={searchTestState?.loading || !String(editRest.fixedParams?.api_key || "").trim()} onClick={testSearchConnection}>
+                                        <button type="button" className="ui-secondary-btn self-start" disabled={searchTestState?.loading || !canTestSearch} onClick={testSearchConnection}>
                                             {searchTestState?.loading ? "测试中…" : "测试连接"}
                                         </button>
                                         {searchTestState?.message && (
@@ -1708,19 +1741,52 @@ export function ToolboxSettings() {
                     return (
                         <ContentDialog
                             title={capability.name}
-                            confirmLabel="我知道了"
+                            confirmLabel="完成"
                             cancelLabel=""
                             onConfirm={() => setEditInternalId(null)}
                             onCancel={() => setEditInternalId(null)}
                         >
-                            <p className="menu-desc text-left leading-relaxed">{getAutoOnlyCapabilityDetail(capability.id)}</p>
+                            <div className="flex flex-col gap-3">
+                                <p className="menu-desc text-left leading-relaxed">{getAutoOnlyCapabilityDetail(capability.id)}</p>
+                                <div className="flex flex-col gap-1">
+                                    <label className="menu-desc ml-1">工具描述</label>
+                                    <Textarea
+                                        value={capability.description}
+                                        onChange={event => updateInternalCapability(capability.id, {
+                                            description: event.target.value,
+                                            descriptionCustomized: true,
+                                        })}
+                                        rows={5}
+                                        className="text-xs"
+                                    />
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="menu-desc !mt-0">改完立即生效；内置升级不会覆盖你的版本。</span>
+                                        <button type="button" onClick={() => resetInternalCapabilityDescription(capability.id)} className="ui-link-btn shrink-0 text-xs">恢复默认描述</button>
+                                    </div>
+                                </div>
+                            </div>
                         </ContentDialog>
                     );
                 }
                 return (
                     <ContentDialog title={capability.name} confirmLabel="完成" onConfirm={() => setEditInternalId(null)} onCancel={() => setEditInternalId(null)}>
                         <div className="flex flex-col gap-3">
-                            <span className="menu-desc">{capability.description}</span>
+                            <div className="flex flex-col gap-1">
+                                <label className="menu-desc ml-1">工具描述</label>
+                                <Textarea
+                                    value={capability.description}
+                                    onChange={event => updateInternalCapability(capability.id, {
+                                        description: event.target.value,
+                                        descriptionCustomized: true,
+                                    })}
+                                    rows={5}
+                                    className="text-xs"
+                                />
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="menu-desc !mt-0">改完立即生效；内置升级不会覆盖你的版本。</span>
+                                    <button type="button" onClick={() => resetInternalCapabilityDescription(capability.id)} className="ui-link-btn shrink-0 text-xs">恢复默认描述</button>
+                                </div>
+                            </div>
                             <div className="flex flex-col gap-1">
                                 <label className="menu-desc ml-1">执行模式</label>
                                 <Select
@@ -1735,7 +1801,7 @@ export function ToolboxSettings() {
                             <div className="ui-group-card">
                                 <span className="menu-label">建议</span>
                                 <span className="menu-desc !mt-0">
-                                    {capability.id === NOTE_WALL_CAPABILITY_ID || capability.id === MUSIC_CONTROL_CAPABILITY_ID
+                                    {capability.id === NOTE_WALL_CAPABILITY_ID || capability.id === MUSIC_CONTROL_CAPABILITY_ID || capability.id === LOCAL_MUSIC_CAPABILITY_ID
                                         ? "这是服务型工具，开启后日常提示词里只会出现服务入口，具体工具会在角色获取后返回。"
                                         : "默认使用“执行前确认”。这样角色可以提出工具请求，但真正落库前仍由你决定。"}
                                 </span>

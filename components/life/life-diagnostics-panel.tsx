@@ -13,7 +13,8 @@ import { isPersonalPushCloudActive, loadPersonalPushCloudState, personalPushFetc
 import { isShellEnvironment } from "@/lib/shell-detect";
 import { resetLifeSystemData } from "@/lib/life/life-reset";
 import { loadVirtualLifeState } from "@/lib/life/life-storage";
-import { CLOUD_BREAKER_CHANGED_EVENT, cloudBreakerState, resetCloudBreaker, type CloudBreakerState } from "@/lib/cloud-circuit-breaker";
+import { CLOUD_BREAKER_CHANGED_EVENT, cloudBreakerState, isCloudBreakerEnabled, resetCloudBreaker, setCloudBreakerEnabled, type CloudBreakerState } from "@/lib/cloud-circuit-breaker";
+import { Toggle } from "@/components/ui/form";
 import { downloadFile } from "@/lib/download-utils";
 import { copyTextToClipboard } from "@/lib/clipboard-utils";
 import { loadCharacters } from "@/lib/character-storage";
@@ -50,6 +51,7 @@ export function LifeDiagnosticsPanel() {
   const [copyStatus, setCopyStatus] = useState("");
   const [snapshotBreaker, setSnapshotBreaker] = useState<CloudBreakerState>(() => cloudBreakerState("life-snapshot"));
   const [pushBreaker, setPushBreaker] = useState<CloudBreakerState>(() => cloudBreakerState("push"));
+  const [breakerEnabled, setBreakerEnabled] = useState<boolean>(() => isCloudBreakerEnabled());
   const refreshInFlightRef = useRef(false);
 
   useEffect(() => {
@@ -409,12 +411,12 @@ export function LifeDiagnosticsPanel() {
         </div>
       </div>
 
-      {snapshotBreaker.paused || pushBreaker.paused ? (
+      {((snapshotBreaker.nextAttemptAt ?? 0) > Date.now()) || ((pushBreaker.nextAttemptAt ?? 0) > Date.now()) ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
           <span>
-            {snapshotBreaker.paused ? ("日程快照已暂停（连续 " + snapshotBreaker.failures + " 次" + (snapshotBreaker.lastError ? "，" + snapshotBreaker.lastError : "") + "）。") : ""}
-            {pushBreaker.paused ? ("离线推送挂载已暂停（连续 " + pushBreaker.failures + " 次" + (pushBreaker.lastError ? "，" + pushBreaker.lastError : "") + "）。") : ""}
-            自动重试已停止，避免继续消耗云端额度。
+            {((snapshotBreaker.nextAttemptAt ?? 0) > Date.now()) ? ("日程快照失败后退避中（连续 " + snapshotBreaker.failures + " 次" + (snapshotBreaker.lastError ? "，" + snapshotBreaker.lastError : "") + "），约 " + Math.max(1, Math.ceil(((snapshotBreaker.nextAttemptAt ?? 0) - Date.now()) / 60000)) + " 分钟后自动重试。") : ""}
+            {((pushBreaker.nextAttemptAt ?? 0) > Date.now()) ? ("离线推送挂载失败后退避中（连续 " + pushBreaker.failures + " 次" + (pushBreaker.lastError ? "，" + pushBreaker.lastError : "") + "），约 " + Math.max(1, Math.ceil(((pushBreaker.nextAttemptAt ?? 0) - Date.now()) / 60000)) + " 分钟后自动重试。") : ""}
+            不会永久停止，到点自动恢复。
           </span>
           <button
             type="button"
@@ -427,10 +429,26 @@ export function LifeDiagnosticsPanel() {
             }}
             className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-amber-300 bg-white px-3 text-xs"
           >
-            重试云端同步
+            立即重试
           </button>
         </div>
       ) : null}
+
+      <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-3 text-xs">
+        <span className="min-w-0 text-stone-600">
+          <b className="text-stone-800">失败自动退避</b>
+          <span className="mt-0.5 block text-[10px] leading-relaxed text-stone-500">开启：失败 3 次起按 1/2/4/8/15 分钟退避，永不永久停止。关闭：完全不退避，按原间隔一直重试。两种模式在持续失败时都会提醒。</span>
+        </span>
+        <Toggle
+          checked={breakerEnabled}
+          onChange={(value) => {
+            setCloudBreakerEnabled(value);
+            setBreakerEnabled(value);
+            setSnapshotBreaker(cloudBreakerState("life-snapshot"));
+            setPushBreaker(cloudBreakerState("push"));
+          }}
+        />
+      </div>
 
       <div className="mt-4 rounded-2xl border border-stone-200 bg-stone-50/80 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">

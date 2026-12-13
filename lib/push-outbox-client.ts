@@ -62,12 +62,13 @@ function clearTimedWakeIfHandled(triggerKey: string | null): void {
     const timedWakeId = getTimedWakeIdFromTriggerKey(triggerKey);
     if (timedWakeId) removeTimedWakeSchedule(timedWakeId);
 }
-function parseLifeSceneProactiveOutput(raw: string): { action: string; dialogues: string[] } {
+function parseLifeSceneProactiveOutput(raw: string): { action: string; dialogues: string[]; sceneDescription: string } {
     // 服务端离线生活主动现在也走 JSON 协议；保留旧 XML/纯文本兜底。
     const parsed = parseLifeOutput(raw);
     return {
         action: parsed.action?.trim() || "",
         dialogues: parsed.dialogues.map(item => item.trim()).filter(Boolean),
+        sceneDescription: parsed.sceneDescription?.trim() || "",
     };
 }
 
@@ -202,7 +203,12 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                                 ];
                                 let next = {
                                     ...state, sceneMessages: [...state.sceneMessages, ...newMessages],
-                                    scenes: state.scenes.map(item => item.id === scene.id ? { ...item, updatedAt: now } : item),
+                                    scenes: state.scenes.map(item => item.id === scene.id ? {
+                                        ...item,
+                                        // 离线回合也按协议返回现场描述：同样实时更新，生图不会用旧画面。
+                                        ...(parsed.sceneDescription ? { currentDescription: parsed.sceneDescription } : {}),
+                                        updatedAt: now,
+                                    } : item),
                                 };
                                 if (parsed.action) next = appendLifeTimelineEntry(next, {
                                     category: "action", title: speakerName + "的行动", details: parsed.action,

@@ -577,7 +577,6 @@ Deno.serve(async (req: Request) => {
    * 用户看到的就是「根本没关上」。
    * 查不到（网络抖动等）按「未被撤销」处理，宁可多发一次也不误杀正常消息。
    */
-  let isLifeSceneJob = false;
   const isCancelled = async (): Promise<boolean> => {
     const response = await rest(
       `push_jobs?id=eq.${encodeURIComponent(job.id)}&select=status&limit=1`,
@@ -739,19 +738,21 @@ Deno.serve(async (req: Request) => {
         const now = Date.now();
         lifeScheduleVersionAtStart = snapshot.scheduleVersion || null;
         const snapshotAt = Date.parse(snapRows[0].updated_at || snapshot.updatedAt || "");
-        if (!Number.isFinite(snapshotAt) || now - snapshotAt > 3 * 60_000) {
-          await writeLifeDiagnostic(
-            "life_schedule_snapshot_stale",
-            "云端日程快照超过 3 分钟未更新，已暂停主动生成，避免角色依据过期地点行动。",
-            "检查 Supabase life-scheduler Cron 是否启用、life_schedule_runtime 表是否可读；恢复后任务会自动续跑。",
-          ).catch(() => undefined);
-          const deferAt = now + 60_000;
-          const deferred = await deferUntil(deferAt, "life schedule: cloud schedule state is stale; waiting for the next server evaluation");
-          if (!deferred?.ok) await finish("done", "life schedule: stale cloud state; defer failed safely");
-          return;
-        }
+        // ── 新鲜度分级（v3）：绝不让生活任务无限延后 ──
+        // 旧逻辑要求浏览器快照 ≤3 分钟新鲜。离线主动的本意是 App 被杀后执行，
+        // 而 App 一死快照必然过期 → 每次到点都延后 60 秒，永远发不出去。
+        // 现在的权威来源是 life-scheduler 写的 life_schedule_runtime（服务端 cron，
+        // 不依赖 App 存活）；浏览器快照只是兜底。
+        //  · 运行态可用（≤10 分钟）→ 直接以运行态为准，不管快照多旧；
+        //  · 运行态不可用但快照 ≤30 分钟 → 用快照 fail-open 生成，写诊断；
+        //  · 两者都不可用但任务已逾期 >30 分钟 → 仍执行（宁可按旧状态行动，
+        //    也不静默丢弃用户约定的主动消息），并写诊断。
+        //  · 只有「快照缺失/极旧 且 任务还没到期多久」才延后等待。
+        const snapshotUsable = Number.isFinite(snapshotAt) && now - snapshotAt <= 30 * 60_000;
+        const overdueMs = now - Date.parse(job.execute_at || "");
+        const overdueHard = Number.isFinite(overdueMs) && overdueMs > 30 * 60_000;
         // Read the per-character authoritative runtime row immediately before generation.
-        // Only apply it when it was computed from the same schedule version as the snapshot.
+        // runtime 只在新鲜（≤10 分钟）时覆盖快照；过期运行态不再压过较新的快照。
         const runtimeResponse = await rest(
           `life_schedule_runtime?user_id=eq.${encodeURIComponent(job.user_id)}`
           + `&scene_id=eq.${encodeURIComponent(lifeSceneMeta.sceneId)}`
@@ -768,36 +769,48 @@ Deno.serve(async (req: Request) => {
         const runtime = runtimeRows[0];
         const runtimeAt = Date.parse(runtime?.updated_at || "");
         const runtimeReady = Boolean(runtime
-          && runtime.schedule_version === snapshot.scheduleVersion
           && Number.isFinite(Number(runtime.state_version))
-          && Number.isFinite(runtimeAt) && now - runtimeAt <= 2 * 60_000
+          && Number.isFinite(runtimeAt) && now - runtimeAt <= 10 * 60_000
           && runtime.location_id && runtime.player_location_id);
         if (!runtimeReady || !runtime) {
+          // 运行态不可用：快照可用（≤30 分钟）或任务逾期太久时 fail-open 执行；
+          // 只有「快照也不可用 且 还没逾期很久」才延后给 life-scheduler 一次机会。
+          if (!snapshotUsable && !overdueHard) {
+            await writeLifeDiagnostic(
+              "life_schedule_runtime_unavailable",
+              "角色云端运行态不可用且浏览器快照已过期，延后一次等待 life-scheduler 计算。",
+              "若反复出现，检查 life_schedule_runtime 表、ai-phone-life-schedule-evaluate Cron 和 life-scheduler 日志。",
+            ).catch(() => undefined);
+            const deferred = await deferUntil(now + 5 * 60_000, "life schedule: authoritative runtime unavailable; one retry after 5 minutes");
+            if (!deferred?.ok) await finish("done", "life schedule: runtime unavailable; defer failed safely");
+            return;
+          }
           await writeLifeDiagnostic(
-            "life_schedule_runtime_unavailable",
-            "角色最新云端运行态不存在、版本不匹配或超过 2 分钟未更新，已阻止使用旧快照生成主动消息。",
-            "等待 life-scheduler 下一分钟完成运行态计算；若持续发生，检查 life_schedule_runtime 表、Cron 和 life-scheduler 日志。",
+            "life_schedule_runtime_degraded",
+            overdueHard
+              ? "运行态不可用且任务已逾期超过 30 分钟：按现有快照状态降级执行，保证主动消息最终送达。"
+              : "运行态不可用：使用最近的浏览器快照降级执行（快照 " + (Number.isFinite(snapshotAt) ? Math.round((now - snapshotAt) / 60000) + " 分钟前" : "缺失") + "）。",
+            "长期降级说明 life-scheduler 没在跑：检查 ai-phone-life-schedule-evaluate Cron 与 life-scheduler 函数部署。",
           ).catch(() => undefined);
-          const deferred = await deferUntil(now + 60_000, "life schedule: authoritative runtime unavailable; waiting for cloud evaluation");
-          if (!deferred?.ok) await finish("done", "life schedule: runtime unavailable; defer failed safely");
-          return;
         }
-        lifeRuntimeStateVersionAtStart = Number(runtime.state_version);
-        await writeLifeTraceEvent("运行态校验通过", "life_runtime_validated", "角色运行态版本、日程版本、更新时间和当前位置均通过校验。");
-        snapshot.playerLocationId = runtime.player_location_id || snapshot.playerLocationId;
-        snapshot.characterLocations = {
-          ...(snapshot.characterLocations || {}),
-          [lifeSceneMeta.characterId]: runtime.location_id || "",
-        };
-        snapshot.actorStates = (snapshot.actorStates || []).map(item => {
-          if (item.ownerType === "player" && item.ownerId === "player") {
-            return { ...item, activity: runtime.player_activity || item.activity, currentLocationName: runtime.player_location_name || item.currentLocationName };
-          }
-          if (item.ownerType === "character" && item.ownerId === lifeSceneMeta.characterId) {
-            return { ...item, activity: runtime.activity || item.activity, currentLocationName: runtime.location_name || item.currentLocationName };
-          }
-          return item;
-        });
+        if (runtimeReady && runtime) {
+          lifeRuntimeStateVersionAtStart = Number(runtime.state_version);
+          await writeLifeTraceEvent("运行态校验通过", "life_runtime_validated", "角色运行态版本、日程版本、更新时间和当前位置均通过校验。");
+          snapshot.playerLocationId = runtime.player_location_id || snapshot.playerLocationId;
+          snapshot.characterLocations = {
+            ...(snapshot.characterLocations || {}),
+            [lifeSceneMeta.characterId]: runtime.location_id || "",
+          };
+          snapshot.actorStates = (snapshot.actorStates || []).map(item => {
+            if (item.ownerType === "player" && item.ownerId === "player") {
+              return { ...item, activity: runtime.player_activity || item.activity, currentLocationName: runtime.player_location_name || item.currentLocationName };
+            }
+            if (item.ownerType === "character" && item.ownerId === lifeSceneMeta.characterId) {
+              return { ...item, activity: runtime.activity || item.activity, currentLocationName: runtime.location_name || item.currentLocationName };
+            }
+            return item;
+          });
+        }
         if (snapshot.enabled === false || snapshot.autonomyEnabled === false || snapshot.proactiveEnabled === false) {
           await finish("done", "life schedule: autonomous life actions disabled by latest cloud settings");
           return;
@@ -1098,25 +1111,26 @@ Deno.serve(async (req: Request) => {
         ? await latestResponse.json().catch(() => []) as Array<{ payload: EncryptedPayload; updated_at?: string }>
         : [];
       const latestRow = latestRows[0];
+      // 快照在生成期间读不到/过期不再硬阻断：App 被杀时快照本来就不再更新，
+      // 内容级 diff（下方场景/位置/活动比对）才是真正的新鲜度裁决。这里只做
+      // 记录级诊断；交付与否交给下方比对和运行态版本检查。
       if (!latestRow) {
-        await writeLifeDiagnostic("life_schedule_snapshot_missing", "生成期间无法重新读取最新生活日程快照，已暂停发送。", "检查 push_bridge_snapshots 表、个人云 service-role 权限和 life-scheduler 部署。").catch(() => undefined);
-        await deferUntil(Date.now() + 60_000, "life schedule: latest snapshot missing during generation");
-        return;
+        await writeLifeDiagnostic("life_schedule_snapshot_missing", "生成期间无法重新读取最新生活日程快照，按生成时状态直接交付。", "若反复出现，检查 push_bridge_snapshots 表权限。").catch(() => undefined);
       }
-      const latestSnapshot = JSON.parse(await decryptPayload(latestRow.payload, payloadKey)) as {
-        updatedAt?: string; scheduleVersion?: string; enabled?: boolean; autonomyEnabled?: boolean; proactiveEnabled?: boolean;
-        playerLocationId?: string; characterLocations?: Record<string, string>;
-        scenes?: Array<{ id?: string; status?: string; locationId?: string; characterIds?: string[] }>;
-        onlineChatCharacterId?: string; onlineChatLeaseUntil?: string;
-        foregroundSceneId?: string; foregroundLeaseUntil?: string;
-        actorStates?: Array<{ ownerType?: string; ownerId?: string; activity?: string }>;
-      };
+      const latestSnapshot = latestRow
+        ? JSON.parse(await decryptPayload(latestRow.payload, payloadKey)) as {
+          updatedAt?: string; scheduleVersion?: string; enabled?: boolean; autonomyEnabled?: boolean; proactiveEnabled?: boolean;
+          playerLocationId?: string; characterLocations?: Record<string, string>;
+          scenes?: Array<{ id?: string; status?: string; locationId?: string; characterIds?: string[] }>;
+          onlineChatCharacterId?: string; onlineChatLeaseUntil?: string;
+          foregroundSceneId?: string; foregroundLeaseUntil?: string;
+          actorStates?: Array<{ ownerType?: string; ownerId?: string; activity?: string }>;
+        }
+        : snapshot;
       const latestNow = Date.now();
-      const latestAt = Date.parse(latestRow.updated_at || latestSnapshot.updatedAt || "");
-      if (!Number.isFinite(latestAt) || latestNow - latestAt > 3 * 60_000) {
-        await writeLifeDiagnostic("life_schedule_snapshot_stale", "生成期间发现生活日程快照已过期，已暂停发送。", "检查 life-scheduler Cron 和 life_schedule_runtime；恢复后任务会自动续跑。").catch(() => undefined);
-        await deferUntil(latestNow + 60_000, "life schedule: latest snapshot stale during generation");
-        return;
+      const latestAt = Date.parse(latestRow?.updated_at || latestSnapshot.updatedAt || "");
+      if (latestRow && Number.isFinite(latestAt) && latestNow - latestAt > 30 * 60_000) {
+        await writeLifeDiagnostic("life_schedule_snapshot_stale", "快照超过 30 分钟未更新；按内容比对结果交付本轮，不再硬阻断。", "持续出现说明 App 长期未打开或快照同步故障。").catch(() => undefined);
       }
       if (latestSnapshot.enabled === false || latestSnapshot.autonomyEnabled === false || latestSnapshot.proactiveEnabled === false) {
         await finish("done", "life schedule: autonomy disabled while generation was running");
@@ -1164,16 +1178,19 @@ Deno.serve(async (req: Request) => {
           : [];
         const latestRuntime = latestRuntimeRows[0];
         const latestRuntimeAt = Date.parse(latestRuntime?.updated_at || "");
-        if (!latestRuntime || !latestRuntimeResponse?.ok
-          || latestRuntime.schedule_version !== latestSnapshot.scheduleVersion
-          || !Number.isFinite(latestRuntimeAt) || latestNow - latestRuntimeAt > 2 * 60_000
-          || Number(latestRuntime.state_version) !== lifeRuntimeStateVersionAtStart) {
+        const runtimeChanged = Boolean(latestRuntime
+          && Number.isFinite(latestRuntimeAt)
+          && latestRuntimeAt > latestNow - 10 * 60_000
+          && Number(latestRuntime.state_version) !== lifeRuntimeStateVersionAtStart);
+        // 只在「运行态确实更新且版本变化」时丢弃重试。运行态缺失/过期（life-scheduler
+        // 没在跑）不再阻断：旧版会在 App 关闭时把到点任务永远卡在这里。
+        if (runtimeChanged) {
           await writeLifeDiagnostic(
             "life_schedule_runtime_changed_during_generation",
-            "生成期间无法确认角色最新云端运行态，或活动/地点版本已变化；本次生成结果已丢弃。",
-            "等待下一轮 life-scheduler 更新运行态后自动重试；若持续发生，检查 Cron 和 life_schedule_runtime 表权限。",
+            "生成期间角色运行态版本已变化；本次生成结果已丢弃并按最新状态重试。",
+            "持续出现属于正常并发；若每次都出现且无对应交互，检查 life-scheduler 日志。",
           ).catch(() => undefined);
-          await deferUntil(latestNow + 60_000, "life schedule: latest authoritative runtime changed or unavailable during generation");
+          await deferUntil(latestNow + 60_000, "life schedule: latest authoritative runtime changed during generation");
           return;
         }
       }

@@ -126,6 +126,8 @@ assert.match(moduleDiagnostics, /桌面小组件 · 网页与原生链路/);
 assert.match(moduleDiagnostics, /现实桥梁 · 感知桥诊断/);
 assert.match(runtimeDiagnostics, /<ModuleDiagnostics\s*\/>/);
 assert.match(app, /life-scene-notification-reply/);
+assert.match(app, /pushSceneMessages\(responseMessages\)/, "proactive scene turns must commit action/dialogue together");
+assert.doesNotMatch(app, /if \(disposed \|\| issues\.length > 0\) return;/, "a completed proactive turn must not be discarded just because the effect re-ran");
 assert.match(app, /searchParams\.get\("sceneId"\)/, "notification deep links must select the requested scene");
 assert.match(app, /recoverPendingLifeSceneTurns\(\)/, "queued scene turns must recover after the app reloads");
 assert.match(app, /setActiveLifeSceneTurn\(pendingTurn\)/, "in-flight scene turns must be persisted before generation");
@@ -198,13 +200,13 @@ assert.match(app, /title: "与我同行：" \+ destination\.name/, "companion sc
 assert.match(app, /activeSlot\?\.kind === "appointment" \|\| activeSlot\?\.source === "event"/, "characters with appointments or fixed events must not be moved by a companion trip");
 assert.match(app, /有约会，未同行/, "skipped companions must be reported to the player");
 assert.match(app, /locationSource: "schedule",\s*manualSetAt: undefined,\s*manualPinned: undefined/, "companion travel must merge a schedule-sourced actual location without leaving manual markers");
-assert.match(app, /前台后续兜底任务已挂载/);
-assert.match(app, /请先启用生活系统、角色自主行动和主动消息/);
+assert.match(app, /LIFE_CLOUD_PROACTIVE_ENABLED \? pickCandidate\(\) : null/);
+assert.match(app, /当前版本已暂停云端后台预约/);
 assert.match(runtime, /export function synchronizeCharacterHomeSchedule/);
 assert.match(runtime, /export function reserveCharacterLocationStay/);
 assert.match(runtime, /export function resolveActorLocation/);
 assert.match(cloud, /resolveActorLocation\(state, "player", "player"\)/);
-assert.match(scheduler, /resolveActorLocation\(state, "character", characterId\)/);
+assert.match(scheduler, /runAutoScheduleRenewal/);
 assert.match(observation, /生活片段补写完成/);
 assert.match(observation, /生活片段补写失败/);
 assert.match(observation, /const fromMs = Math\.max\(previousCovered, defaultStart\)/);
@@ -232,18 +234,16 @@ assert.match(push, /isLifeSleepActivity/);
 assert.match(push, /appendLifeScheduleContext/);
 assert.match(push, /onlineChatCharacterId === lifeSceneMeta\.characterId/);
 assert.match(push, /daily generation cap reached/);
-assert.match(scheduler, /cloudManaged: true/);
-assert.doesNotMatch(scheduler, /remaining: 72|repeatUntil/);
-
-assert.match(scheduler, /await syncLifeScheduleSnapshot\(\)/);
+assert.match(scheduler, /LIFE_CLOUD_PROACTIVE_ENABLED/);
+assert.match(scheduler, /cancelBailoutPrefix\("life-scene:"\)/);
+assert.match(scheduler, /后台主动任务已清理/);
+assert.match(scheduler, /LEGACY_CLEANUP_KEY/);
+assert.match(scheduler, /localStorage\.setItem\(LEGACY_CLEANUP_KEY/);
+assert.doesNotMatch(scheduler, /disabledCleanupDone/, "legacy cleanup must not repeat on every app start");
+assert.doesNotMatch(scheduler, /armLifeSceneProactiveBailout/);
+assert.doesNotMatch(scheduler, /syncLifeScheduleSnapshot/);
 assert.match(scheduler, /rerunRequested = true/);
 assert.match(scheduler, /const onScheduleChanged = \(\) => \{ start\(\); \}/);
-assert.match(scheduler, /const scene = state\.scenes\.find\(item => item\.status === "active"\s*&& item\.participants\.some/);
-assert.match(scheduler, /source: "schedule"/);
-assert.match(scheduler, /主动消息已关闭，撤销待执行任务/);
-assert.match(scheduler, /云端仍按七日日程计算角色活动与地点/);
-assert.match(scheduler, /scene\.status === "active" && participant\.activity !== "离开"/);
-assert.doesNotMatch(scheduler, /cancelBailoutPrefix\(prefix\)/);
 assert.match(bailout, /input\.source \?\? "foreground"/);
 assert.match(bailout, /characterId \+ ":foreground"/);
 assert.match(bailout, /resolveChatSessionCharacterId\(session\) !== input\.characterId/, "life-scene arm must resolve the session's character through the canonical session resolver (legacy sessions store Character.id in contactId)");
@@ -448,8 +448,8 @@ assert.match(lifeTypesSource, /imageId\?: string/,
   "scene image chat cards must reference gallery media by ID rather than duplicate image bytes");
 assert.match(app, /legacySceneImageMessages/,
   "pre-existing gallery images must be backfilled into the scene chat timeline");
-assert.match(app, /sceneMessages: \[\.\.\.latest\.sceneMessages, \.\.\.imageMessages\]/,
-  "newly generated scene images must append chat cards in the same state commit");
+assert.match(app, /sceneMessages: nextMessages/,
+  "newly generated scene images must commit chat cards together; regeneration replaces the old image card");
 assert.match(app, /message\.imageId \? <div/,
   "scene chat must render image references as image cards");
 assert.match(app, /setImageViewerOpen\(true\)/,
@@ -469,12 +469,15 @@ const [realityNative, realityCallControl, realityRoute, realityPushWorker, reali
   read("../android-shell/app/src/main/java/app/floatphone/shell/CallControlService.kt"),
   read("../app/api/push/bridge-native-event/route.ts"),
   read("../supabase/functions/push-bridge/index.ts"),
-  read("../components/reality-bridge-app.tsx"),
+  Promise.all([
+    await read("../components/reality-bridge-app.tsx"),
+    read("../lib/reality-bridge/native-sync.ts"),
+  ]).then(parts => parts.join("\n")),
   read("../android-shell/app/src/main/java/app/floatphone/shell/PushService.kt"),
   read("../android-shell/app/src/main/java/app/floatphone/shell/MainActivity.kt"),
   read("../components/settings/runtime-diagnostics.tsx"),
   read("../lib/reality-bridge/engine.ts"),
-  read("../components/reality-bridge-scheduler.tsx"),
+  await read("../components/reality-bridge-scheduler.tsx"),
 ]);
 assert.match(realityNative, /fun postOfflineNotificationFallback\([\s\S]*?enqueueChatMessage\([\s\S]*?postNotification\(/, "offline fallback must persist a chat message and show its native alert");
 assert.match(realityNative, /fun pendingChatMessages/, "native bridge must expose its durable chat queue");
@@ -546,5 +549,45 @@ assert.match(diagnostics, /api\/push\/selfcheck\?probe=1/, "test notification mu
 assert.match(realityPushWorker, /bridgeEventId/, "push worker must attach event identity to notification payload");
 assert.match(realityUi, /请以这个角色本人的口吻，生成 15 条可直接作为 Android 系统通知正文的离线回复/, "offline reply generation must prepare character-voiced native notification text");
 assert.match(realityUi, /offlineReplies: \(rule\.offlineReplies === undefined \? defaultOfflineReplies\(rule\.matchType\) : rule\.offlineReplies\)/, "legacy rules receive defaults but intentionally emptied reply libraries stay empty");
+
+// 四层记忆：生活现场只注入当前情景大前提，历史对话/共同记忆/生活记录统一进短期记忆。
+assert.match(shortTermAssembler, /"life_scene_message:" \+ message\.id/, "life scene dialogue must stay in short-term memory");
+assert.match(shortTermAssembler, /"life_shared_event:" \+ fact\.id/, "shared life events must stay in short-term memory");
+assert.doesNotMatch(scenePrompt, /【本场景最近发生的对话】/, "life context must not repeat recent dialogue already in short-term memory");
+assert.doesNotMatch(scenePrompt, /【该角色参与过的共同记忆事实】/, "life context must not repeat shared memories already in short-term memory");
+assert.doesNotMatch(scenePrompt, /近期生活记录/, "life context must not repeat the life timeline already in short-term memory");
+assert.doesNotMatch(scenePrompt, /角色有理由知道的实际状态/, "life context must not repeat participant activity as a second state block");
+assert.match(scenePrompt, /住宅ID：/, "life context must keep canonical home IDs for schedule/invitation tools");
+assert.match(scenePrompt, /\.slice\(0, 5\)/, "life context should only keep the nearest schedule slots");
+assert.match(chatEngine, /appId !== "life" && session\.offlineSummaryRetry !== false/, "life turns must not fire the unused summary retry request");
+
+// 原生优先：设备状态信号必须在本机立即执行，不等云端回执。
+const nativeReality = await read("../android-shell/app/src/main/java/app/floatphone/shell/NativeRealityBridge.kt");
+const callControl = await read("../android-shell/app/src/main/java/app/floatphone/shell/CallControlService.kt");
+const notificationBridge = await read("../android-shell/app/src/main/java/app/floatphone/shell/RealityNotificationBridge.kt");
+assert.match(nativeReality, /INSTANT_LOCAL_TYPES/, "device state signals must have an instant-local lane");
+assert.match(nativeReality, /isInstantLocalSignal/, "native callers must be able to identify instant-local signals");
+assert.match(nativeReality, /"收到通知"/, "notification signals must be part of the native signal set");
+assert.match(nativeReality, /wantsScreenSignals/, "screen rules must be able to start the native monitor");
+assert.match(nativeReality, /pendingSignalFeed/, "native signals must feed the user-visible signal record");
+assert.match(nativeReality, /updateSignalFeedEvent/, "native feed entries must carry matched rule/action metadata");
+assert.match(await read("../lib/reality-bridge/native-sync.ts"), /chatRole/, "native rules must carry the configured chat role");
+assert.match(nativeReality, /\.put\("role", rule\.optString\("chatRole"/, "native chat imports must preserve system/assistant role");
+assert.match(await read("../lib/reality-bridge/engine.ts"), /const role: ChatMessage\["role"\]/, "native offline imports must preserve system messages as narration");
+assert.match(await read("../components/reality-bridge-scheduler.tsx"), /syncNativeRealityBridgeRules/, "startup must refresh the native rule snapshot");
+assert.match(await read("../android-shell/app/src/main/java/app/floatphone/shell/MainActivity.kt"), /getPendingNativeRealitySignals/, "the WebView must be able to read native signal records");
+assert.match(await read("../lib/reality-bridge/engine.ts"), /syncNativeSignalFeed/, "the WebView must import native signal records separately from chat actions");
+assert.match(await read("../components/reality-bridge-scheduler.tsx"), /syncNativeSignalFeed/, "the scheduler must import native signal records on every poll");
+assert.match(await read("../android-shell/app/src/main/java/app/floatphone/shell/NativeRealityRealtimeMonitorService.kt"), /registerScreenMonitor/, "the always-on native monitor must capture screen/keyguard events");
+assert.match(await read("../android-shell/app/src/main/java/app/floatphone/shell/NativeRealityStateMonitor.kt"), /wantsScreenSignals/, "screen rules must start monitoring even when battery/network are off");
+assert.match(callControl, /instantLocal = instantLocal/, "native event enqueue must pass the instant-local flag into capture");
+assert.match(callControl, /last_instant_/, "duplicate power/screen broadcasts must be collapsed before rule cooldowns");
+assert.match(callControl, /MainActivity\.isForeground\) \{\s*if \(ShellBus\.isWebAlive\(\)\) ShellBus\.dispatchOverlayEvent\("realityBridge"\)/, "foreground AI events must wake the WebView instead of waiting for cloud");
+assert.match(await read("../components/reality-bridge-scheduler.tsx"), /realityBridge/, "the WebView scheduler must listen for the native reality-bridge wake event");
+assert.match(notificationBridge, /NotificationListenerService|StatusBarNotification/, "notification content must be captured through the notification listener");
+assert.match(notificationBridge, /wantsNotificationSignals/, "notification content must stay off until a rule asks for it");
+assert.match(await read("../android-shell/app/src/main/java/app/floatphone/shell/MediaControlListenerService.kt"), /RealityNotificationBridge\.onNotificationPosted/, "the listener service must forward notifications to the local bridge");
+assert.match(await read("../lib/reality-bridge/defaults.ts"), /"收到通知"/, "notification signal must be exposed to rule editors");
+assert.match(await read("../components/reality-bridge-app.tsx"), /scene_notification/, "rule editor must offer a notification preset");
 
 console.log("Life-system and background-enhancement wiring checks passed.");

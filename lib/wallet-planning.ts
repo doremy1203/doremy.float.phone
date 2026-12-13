@@ -31,7 +31,7 @@ function normalize(raw: unknown): WalletPlanningState {
     const v = asRecord(entry);
     return {
       id: String(v.id || id("budget")),
-      month: /^\\d{4}-\\d{2}$/.test(String(v.month)) ? String(v.month) : new Date().toISOString().slice(0, 7),
+      month: /^\d{4}-\d{2}$/.test(String(v.month)) ? String(v.month) : new Date().toISOString().slice(0, 7),
       category: String(v.category || "其他").slice(0, 32),
       limit: money(v.limit),
       createdAt: String(v.createdAt || new Date().toISOString()),

@@ -834,12 +834,32 @@ Deno.serve(async (request: Request) => {
      limit 5
   ) j;
 $CRON$)`);
+          // 生活系统主动消息调度保持暂停（与 SQL 文档一致）。打开在线推送时
+          // 不能把每分钟的 life-scheduler cron 又装回来；旧任务若还在，只撤不建。
+          await sql.unsafe(`select cron.unschedule('ai-phone-life-schedule-evaluate')`).catch(() => {});
+          // 暂停前上传的 7 日快照也要清掉，否则一旦网关被误重建，life-scheduler
+          // 仍会拿旧日程继续发主动消息。触发器只拦新写入，管不到存量。
+          await sql.unsafe(`delete from public.push_bridge_snapshots where rule_id = 'life-schedule'`).catch(() => {});
+          // 清理策略与 SQL 文档保持一致：1 天 cron 日志、7 天已完成任务/已消费回传、
+          // 14 天生活诊断事件、30 天已解决诊断。不要覆盖回旧的 3 天策略。
           await sql.unsafe(`select cron.schedule('ai-phone-personal-push-cron-cleanup', '0 3 * * *', $CRON$
-  delete from cron.job_run_details where end_time < now() - interval '3 days';
+  delete from cron.job_run_details where end_time < now() - interval '1 day';
+  delete from public.push_jobs
+   where status in ('done', 'failed', 'cancelled')
+     and updated_at < now() - interval '7 days';
+  delete from public.push_outbox
+   where consumed_at is not null
+     and consumed_at < now() - interval '7 days';
+  delete from public.life_schedule_diagnostic_events
+   where created_at < now() - interval '14 days';
+  delete from public.life_schedule_diagnostics
+   where resolved_at is not null
+     and resolved_at < now() - interval '30 days';
 $CRON$)`);
           return json({ ok: true, scheduled: true });
         }
         await sql.unsafe("select cron.unschedule('ai-phone-personal-push-jobs-scan')").catch(() => {});
+        await sql.unsafe("select cron.unschedule('ai-phone-life-schedule-evaluate')").catch(() => {});
         await sql.unsafe("select cron.unschedule('ai-phone-personal-push-cron-cleanup')").catch(() => {});
         return json({ ok: true, scheduled: false });
       } finally {
@@ -970,46 +990,11 @@ $CRON$)`);
     }
 
     if (action === "life-schedule-snapshot" && request.method === "POST") {
-      // 独立个人云专用生活快照入口。不能复用 bridge-sync，否则仅同步日程时会把
-      // 已有现实桥规则/云配置覆盖为空数组。
-      const body = await request.json().catch(() => ({})) as {
-        snapshots?: Array<{ ruleId?: unknown; payload?: unknown }>;
-        deleteRuleIds?: unknown;
-      };
-      const config = await loadConfig();
-      if (!config.payload_key) throw new Error("生活日程快照加密密钥未初始化。");
-      const deleteIds = Array.isArray(body.deleteRuleIds)
-        ? body.deleteRuleIds.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length < 100).slice(0, 30)
-        : [];
-      for (const ruleId of deleteIds) {
-        await readJson(await rest(
-          `push_bridge_snapshots?user_id=eq.${OWNER_ID}&rule_id=eq.${encodeURIComponent(ruleId)}`,
-          { method: "DELETE", headers: { Prefer: "return=representation" } },
-        ));
-      }
-      const snapshots = Array.isArray(body.snapshots) ? body.snapshots.slice(0, 5) : [];
-      let saved = 0;
-      for (const snapshot of snapshots) {
-        const ruleId = cleanText(snapshot?.ruleId, 100);
-        if (!ruleId || !snapshot?.payload || typeof snapshot.payload !== "object") continue;
-        const plainJson = JSON.stringify(snapshot.payload);
-        if (plainJson.length > MAX_PAYLOAD_BYTES) return json({ ok: false, error: "生活日程快照超过 900KB。" }, 413);
-        await readJson(await rest(
-          `push_bridge_snapshots?user_id=eq.${OWNER_ID}&rule_id=eq.${encodeURIComponent(ruleId)}`,
-          { method: "DELETE", headers: { Prefer: "return=representation" } },
-        ));
-        await readJson(await rest("push_bridge_snapshots", {
-          method: "POST",
-          headers: { Prefer: "return=representation" },
-          body: JSON.stringify([{
-            user_id: OWNER_ID, rule_id: ruleId,
-            payload: await encryptPayload(plainJson, config.payload_key),
-            updated_at: new Date().toISOString(),
-          }]),
-        }));
-        saved += 1;
-      }
-      return json({ ok: true, saved, deleted: deleteIds.length });
+      // Hard-off: the cloud life evaluator is paused. Older clients may still try
+      // to upload a ~700KB seven-day snapshot on every foreground-chat refresh.
+      // Acknowledge without writing so stale app versions cannot recreate the
+      // unused snapshot or consume database/egress quota.
+      return json({ ok: true, saved: 0, deleted: 0, disabled: true });
     }
 
     if (action === "life-schedule-diagnostics" && request.method === "GET") {

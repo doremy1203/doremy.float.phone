@@ -50,14 +50,17 @@ import { Avatar } from "@/components/ui/primitives";
 import { StoryHtmlRenderer, type StoryVoiceSegment } from "@/components/ui/story-html-renderer";
 import { StorySettingsPage, STORY_DEFAULT_STATUS_RENDER, STORY_DEFAULT_THEATER_RENDER } from "@/components/story/story-settings-page";
 import { loadCharacters } from "@/lib/character-storage";
-import { maybeRunSummarization } from "@/lib/memory-summarizer";
-import { incrementEventCounter } from "@/lib/memory-storage";
 import { loadBindingConfig, loadPresets, resolveBinding, resolveUserIdentity } from "@/lib/settings-storage";
 import {
-  generateStoryCompletion,
   getStoryRenderSignature,
   rebuildStorySessionRenderCache,
 } from "@/lib/story-engine";
+import {
+  listRunningStoryGenerations,
+  runStoryGeneration,
+  subscribeStoryGeneration,
+  cancelStoryGeneration,
+} from "@/lib/story-generation-runner";
 import {
   createOrGetStorySession,
   createStoryGroup,
@@ -110,12 +113,6 @@ type StoryAppProps = {
   onClose: () => void;
 };
 
-type StoryGenerationRun = {
-  runId: string;
-  controller: AbortController;
-};
-
-const activeStoryGenerationRuns = new Map<string, StoryGenerationRun>();
 const storyVoiceCache = new Map<string, Blob>();
 const STORY_VOICE_CACHE_LIMIT = 24;
 const STORY_ACTIVE_CHARACTER_KEY = "story-last-active-character-id";
@@ -160,43 +157,6 @@ function cacheStoryVoice(key: string, blob: Blob) {
     if (!oldest) break;
     storyVoiceCache.delete(oldest);
   }
-}
-
-function createStoryGenerationRun(sessionId: string): StoryGenerationRun {
-  activeStoryGenerationRuns.get(sessionId)?.controller.abort();
-  const run = {
-    runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    controller: new AbortController(),
-  };
-  activeStoryGenerationRuns.set(sessionId, run);
-  return run;
-}
-
-function isStoryGenerationRunActive(sessionId: string, runId: string): boolean {
-  const run = activeStoryGenerationRuns.get(sessionId);
-  return Boolean(run && run.runId === runId && !run.controller.signal.aborted);
-}
-
-function finishStoryGenerationRun(sessionId: string, runId: string): boolean {
-  const run = activeStoryGenerationRuns.get(sessionId);
-  if (!run || run.runId !== runId) return false;
-  activeStoryGenerationRuns.delete(sessionId);
-  return true;
-}
-
-function cancelStoryGenerationRun(sessionId: string): boolean {
-  const run = activeStoryGenerationRuns.get(sessionId);
-  if (!run) return false;
-  run.controller.abort();
-  activeStoryGenerationRuns.delete(sessionId);
-  return true;
-}
-
-function isAbortLikeError(error: unknown): boolean {
-  if (!error) return false;
-  if (error instanceof DOMException && error.name === "AbortError") return true;
-  if (error instanceof Error) return error.name === "AbortError" || /aborted|abort/i.test(error.message);
-  return false;
 }
 
 function formatStoryTime(iso: string): string {
@@ -658,11 +618,21 @@ export function StoryApp({ onClose }: StoryAppProps) {
       voiceRequestIdRef.current += 1;
       voicePlaybackRef.current?.abort();
       if (voiceNoticeTimerRef.current) clearTimeout(voiceNoticeTimerRef.current);
-      if (activeSessionIdRef.current) {
-        cancelStoryGenerationRun(activeSessionIdRef.current);
-      }
+      // 生成任务由模块级 runner 持有：离开剧情页（去聊天、音乐工作室）不取消，回来能看到结果。
     };
   }, []);
+
+  // 生成状态跟着 runner 走：页面重新进入时把仍在跑的会话标出来，跑完自动刷新消息。
+  useEffect(() => {
+    for (const sessionId of listRunningStoryGenerations()) markGenerating(sessionId, true);
+    return subscribeStoryGeneration((sessionId, running) => {
+      markGenerating(sessionId, running);
+      if (!running && activeSessionIdRef.current === sessionId) {
+        setMessages(loadStoryMessages(sessionId));
+        setStorageVersion((value) => value + 1);
+      }
+    });
+  }, [markGenerating]);
 
   useEffect(() => {
     voiceSequenceIndexRef.current = 0;
@@ -1425,7 +1395,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     voiceSequenceIndexRef.current = segments.length;
   }, [collectStoryVoiceSegments, playStoryVoice, playingVoiceSegmentId, showVoiceNotice, uiPrefs.voiceEnabled]);
 
-  async function handleSend(userTextInput: string) {
+  function handleSend(userTextInput: string) {
     const userText = userTextInput.trim();
     if (!activeSessionId || !userText || isGenerating) return;
     const sessionId = activeSessionId;
@@ -1439,81 +1409,36 @@ export function StoryApp({ onClose }: StoryAppProps) {
     });
     setMessages((prev) => [...prev, userMessage]);
     setStorageVersion((value) => value + 1);
-    markGenerating(sessionId, true);
-    const generationRun = createStoryGenerationRun(sessionId);
-    const generationRunId = generationRun.runId;
-    const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
 
-    try {
-      const historyForGeneration = loadStoryMessages(sessionId);
-      const result = await generateStoryCompletion(characterId, historyForGeneration, {
-        sessionFoldTags: currentSession?.foldTags,
-        sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
-        floatingChatContext,
-        participantIds: currentSession?.participantIds || [characterId],
-        storyMemory: {
-          independent: currentSession?.independentStory,
-          inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
-          startedAt: currentSession?.createdAt,
-          sessionId: currentSession?.id,
-          ownerType: currentSession?.ownerType || "single",
-          ownerId: currentSession?.ownerId || currentSession?.characterId,
-          memorySettings: resolveStoryMemorySettings(currentSession),
-        },
-        signal: generationRun.controller.signal,
-      });
-      if (!isCurrentGeneration()) return;
-      const assistantMessage = pushStoryMessage({
-        sessionId,
-        role: "assistant",
-        rawContent: result.rawText,
-        renderedContent: result.renderedText,
-        storySummary: result.storySummary,
-        branchMemorySummary: resolveStoryMemorySettings(currentSession).writeBranchMemory ? result.storySummary : "",
-        regexSignature: result.regexSignature,
-        parserVersion: result.parserVersion,
-      });
-      if (activeSessionIdRef.current === sessionId) {
-        setMessages(loadStoryMessages(sessionId)); // 按会话从存储重读，杜绝跨会话串消息
-      }
-      setStorageVersion((value) => value + 1);
-
-      const memoryCharacterIds = currentSession?.participantIds?.length ? currentSession.participantIds : [characterId];
-      const storyCharacters = memoryCharacterIds
+    // 生成交给模块级 runner：离开剧情页也会继续跑，结果直接写进存储。
+    const memorySettings = resolveStoryMemorySettings(currentSession);
+    const memoryCharacterIds = currentSession?.participantIds?.length ? currentSession.participantIds : [characterId];
+    void runStoryGeneration({
+      sessionId,
+      characterId,
+      settings: currentSession?.settings,
+      foldTags: currentSession?.foldTags,
+      contextExcludedTags: currentSession?.contextExcludedTags,
+      floatingChatContext,
+      participantIds: currentSession?.participantIds || [characterId],
+      storyMemory: {
+        independent: currentSession?.independentStory,
+        inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
+        startedAt: currentSession?.createdAt,
+        sessionId: currentSession?.id,
+        ownerType: currentSession?.ownerType || "single",
+        ownerId: currentSession?.ownerId || currentSession?.characterId,
+        memorySettings,
+      },
+      writeBranchMemory: memorySettings.writeBranchMemory,
+      writeLongTermMemory: memorySettings.writeLongTermMemory,
+      writeCoreMemory: memorySettings.writeCoreMemory,
+      memoryCharacters: memoryCharacterIds
         .map((id) => characters.find((character) => character.id === id))
-        .filter((item): item is NonNullable<typeof item> => Boolean(item));
-      if (storyCharacters.length && (resolveStoryMemorySettings(currentSession).writeLongTermMemory || resolveStoryMemorySettings(currentSession).writeCoreMemory)) {
-        void (async () => {
-          try {
-            for (const storyCharacter of storyCharacters) {
-              incrementEventCounter(storyCharacter.id);
-              incrementEventCounter(storyCharacter.id);
-              await maybeRunSummarization(storyCharacter.id, storyCharacter.name, { writeLongTermMemory: resolveStoryMemorySettings(currentSession).writeLongTermMemory, writeCoreMemory: resolveStoryMemorySettings(currentSession).writeCoreMemory });
-            }
-          } catch (err) {
-            console.warn("[StoryApp] Memory counter/summarization failed:", err);
-          }
-        })();
-      }
-    } catch (error) {
-      if (!isCurrentGeneration() || isAbortLikeError(error)) return;
-      const errText = error instanceof Error ? error.message : "剧情生成失败，请稍后再试。";
-      const systemMessage = pushStoryMessage({
-        sessionId,
-        role: "system",
-        rawContent: errText,
-        renderedContent: errText,
-      });
-      if (activeSessionIdRef.current === sessionId) {
-        setMessages(loadStoryMessages(sessionId));
-      }
-      setStorageVersion((value) => value + 1);
-    } finally {
-      if (finishStoryGenerationRun(sessionId, generationRunId)) {
-        markGenerating(sessionId, false);
-      }
-    }
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({ id: item.id, name: item.name })),
+      failureFallback: "剧情生成失败，请稍后再试。",
+    });
   }
 
   // 私聊邀请/快捷新分线进入后，由角色直接开场；提示只参与本次生成，不渲染成用户气泡。
@@ -1535,15 +1460,16 @@ export function StoryApp({ onClose }: StoryAppProps) {
       renderedContent: prompt,
       createdAt: session.autoStartRequestedAt || new Date().toISOString(),
     };
-    markGenerating(sessionId, true);
-    const generationRun = createStoryGenerationRun(sessionId);
-    const generationRunId = generationRun.runId;
-    const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
-
-    void generateStoryCompletion(characterId, [...loadStoryMessages(sessionId), virtualMessage], {
-      sessionFoldTags: session.foldTags,
-      sessionContextExcludedTags: session.contextExcludedTags,
+    // 开场同样交给模块级 runner：中途离开剧情页也不会白跑。
+    const memorySettings = resolveStoryMemorySettings(session);
+    const memoryCharacterIds = session.participantIds?.length ? session.participantIds : [characterId];
+    void runStoryGeneration({
+      sessionId,
+      characterId,
+      history: [...loadStoryMessages(sessionId), virtualMessage],
       settings: session.settings,
+      foldTags: session.foldTags,
+      contextExcludedTags: session.contextExcludedTags,
       floatingChatContext,
       participantIds: session.participantIds || [characterId],
       storyMemory: {
@@ -1553,40 +1479,16 @@ export function StoryApp({ onClose }: StoryAppProps) {
         sessionId: session.id,
         ownerType: session.ownerType || "single",
         ownerId: session.ownerId || session.characterId,
-        memorySettings: resolveStoryMemorySettings(session),
+        memorySettings,
       },
-      signal: generationRun.controller.signal,
-    }).then((result) => {
-      if (!isCurrentGeneration()) return;
-      pushStoryMessage({
-        sessionId,
-        role: "assistant",
-        rawContent: result.rawText,
-        renderedContent: result.renderedText,
-        storySummary: result.storySummary,
-        branchMemorySummary: resolveStoryMemorySettings(session).writeBranchMemory ? result.storySummary : "",
-        regexSignature: result.regexSignature,
-        parserVersion: result.parserVersion,
-      });
-      if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
-      setStorageVersion((value) => value + 1);
-
-      if (resolveStoryMemorySettings(session).writeLongTermMemory || resolveStoryMemorySettings(session).writeCoreMemory) {
-        for (const id of session.participantIds?.length ? session.participantIds : [characterId]) {
-          const item = characters.find((candidate) => candidate.id === id);
-          if (!item) continue;
-          incrementEventCounter(item.id);
-          void maybeRunSummarization(item.id, item.name, { writeLongTermMemory: resolveStoryMemorySettings(session).writeLongTermMemory, writeCoreMemory: resolveStoryMemorySettings(session).writeCoreMemory }).catch(() => undefined);
-        }
-      }
-    }).catch((error) => {
-      if (!isCurrentGeneration() || isAbortLikeError(error)) return;
-      const text = error instanceof Error ? error.message : "剧情自动开场失败，请点击续写重试。";
-      pushStoryMessage({ sessionId, role: "system", rawContent: text, renderedContent: text });
-      if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
-      setStorageVersion((value) => value + 1);
-    }).finally(() => {
-      if (finishStoryGenerationRun(sessionId, generationRunId)) markGenerating(sessionId, false);
+      writeBranchMemory: memorySettings.writeBranchMemory,
+      writeLongTermMemory: memorySettings.writeLongTermMemory,
+      writeCoreMemory: memorySettings.writeCoreMemory,
+      memoryCharacters: memoryCharacterIds
+        .map((id) => characters.find((candidate) => candidate.id === id))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({ id: item.id, name: item.name })),
+      failureFallback: "剧情自动开场失败，请点击续写重试。",
     });
   }, [activeCharacterId, activeSessionId, currentSession?.autoStartPrompt, ready]);
 
@@ -1677,9 +1579,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
   function handleStopGeneration() {
     if (!activeSessionId) return;
-    const cancelled = cancelStoryGenerationRun(activeSessionId);
-    if (!cancelled && !isGenerating) return;
-    markGenerating(activeSessionId, false);
+    // runner 取消后会广播一次状态，markGenerating 由订阅统一处理。
+    cancelStoryGeneration(activeSessionId);
   }
 
   function handleTouchStart(clientX: number) {
@@ -1823,43 +1724,35 @@ export function StoryApp({ onClose }: StoryAppProps) {
     // 看起来像"页面跳到上面"；这里主动贴底，让视线落在生成指示器上
     autoBottomLockRef.current = true;
     requestAnimationFrame(() => scrollStoryToBottom());
-    markGenerating(sessionId, true);
-    const generationRun = createStoryGenerationRun(sessionId);
-    const generationRunId = generationRun.runId;
-    const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
-    try {
-      const result = await generateStoryCompletion(characterId, contextMessages, {
-        sessionFoldTags: currentSession?.foldTags,
-        sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
-        floatingChatContext,
-        participantIds: currentSession?.participantIds || [characterId],
-        storyMemory: {
-          independent: currentSession?.independentStory,
-          inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
-          startedAt: currentSession?.createdAt,
-        },
-        signal: generationRun.controller.signal,
-      });
-      if (!isCurrentGeneration()) return;
-      const assistantMessage = pushStoryMessage({
-        sessionId, role: "assistant",
-        rawContent: result.rawText, renderedContent: result.renderedText,
-        storySummary: result.storySummary, branchMemorySummary: resolveStoryMemorySettings(currentSession).writeBranchMemory ? result.storySummary : "", regexSignature: result.regexSignature, parserVersion: result.parserVersion,
-      });
-      if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
-      setStorageVersion(v => v + 1);
-    } catch (error) {
-      if (!isCurrentGeneration() || isAbortLikeError(error)) return;
-      const errText = error instanceof Error ? error.message : "重试失败，请稍后再试。";
-      const systemMessage = pushStoryMessage({ sessionId, role: "system", rawContent: errText, renderedContent: errText });
-      if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
-      setStorageVersion(v => v + 1);
-    } finally {
-      if (finishStoryGenerationRun(sessionId, generationRunId)) {
-        markGenerating(sessionId, false);
-      }
-    }
+    // 重试也走模块级 runner：和发送一样，离开剧情页不中断。
+    const memorySettings = resolveStoryMemorySettings(currentSession);
+    const memoryCharacterIds = currentSession?.participantIds?.length ? currentSession.participantIds : [characterId];
+    void runStoryGeneration({
+      sessionId,
+      characterId,
+      history: contextMessages,
+      settings: currentSession?.settings,
+      foldTags: currentSession?.foldTags,
+      contextExcludedTags: currentSession?.contextExcludedTags,
+      floatingChatContext,
+      participantIds: currentSession?.participantIds || [characterId],
+      // 和正常发送用同一份分线记忆设置；之前漏了这几个字段，重试会按默认值去读记忆。
+      storyMemory: {
+        independent: currentSession?.independentStory,
+        inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
+        startedAt: currentSession?.createdAt,
+        sessionId: currentSession?.id,
+        ownerType: currentSession?.ownerType || "single",
+        ownerId: currentSession?.ownerId || currentSession?.characterId,
+        memorySettings,
+      },
+      writeBranchMemory: memorySettings.writeBranchMemory,
+      memoryCharacters: memoryCharacterIds
+        .map((id) => characters.find((character) => character.id === id))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => ({ id: item.id, name: item.name })),
+      failureFallback: "重试失败，请稍后再试。",
+    });
   }
 
   // 快捷输入面板：选项与光标位置来自公用仓库中当前角色选中的方案；选项全空时回落默认符号

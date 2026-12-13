@@ -9,9 +9,7 @@ const activity = read("android-shell/app/src/main/java/app/floatphone/shell/Main
 const intentionallyUnusedPermissions = [
   "android.permission.READ_CONTACTS",
   "android.permission.READ_MEDIA_IMAGES",
-  "android.permission.READ_MEDIA_AUDIO",
   "android.permission.READ_MEDIA_VIDEO",
-  "android.permission.READ_EXTERNAL_STORAGE",
   "android.permission.READ_PHONE_STATE",
   "android.permission.READ_CALL_LOG",
   "android.permission.READ_SMS",

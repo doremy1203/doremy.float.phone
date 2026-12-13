@@ -36,6 +36,8 @@ type DeviceActionBridgeLike = {
   focusLockScheduleCancel?: (id: string) => boolean;
   consumeScheduledFocus?: () => string;
   appLockStart?: (json: string) => string;
+  appLockSchedule?: (json: string) => string;
+  appLockScheduleCancel?: (id: string) => boolean;
   appLockStop?: () => string;
   appLockTemporaryPass?: (minutes: number) => string;
   appLockStatus?: () => string;
@@ -196,6 +198,18 @@ export function appLockStart(payload: Record<string, unknown>): DeviceActionResu
   } catch {
     return { ok: false, reason: "小手段启动失败" };
   }
+}
+
+/** 原生定时应用锁：由 AlarmManager 负责执行，WebView 退出不影响预约。 */
+export function appLockSchedule(payload: Record<string, unknown>): DeviceActionResult {
+  try {
+    const raw = bridge()?.appLockSchedule?.(JSON.stringify(payload));
+    if (raw === undefined) return { ok: false, reason: "当前 App 版本不支持定时锁应用" };
+    return parseResult(raw, "定时锁应用失败");
+  } catch { return { ok: false, reason: "定时锁应用失败" }; }
+}
+export function appLockScheduleCancel(id: string): boolean {
+  try { return bridge()?.appLockScheduleCancel?.(id) === true; } catch { return false; }
 }
 
 export function appLockStop(): DeviceActionResult {

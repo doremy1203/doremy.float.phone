@@ -139,6 +139,18 @@
   z-index: 1;
 }
 
+/* 壁纸模糊时需要向四周外扩（见 wallpaperStyle 的 inset），但外扩会撑大
+   .phone-shell 的 scrollWidth。overflow:hidden 仍可被浏览器为聚焦输入框而程序化
+   横向滚动，导致整个手机画面左移。这里用固定 inset 的裁剪层把外扩部分吃掉，
+   保证 shell 的滚动宽度始终等于屏幕宽度。 */
+.phone-wallpaper-clip {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .phone-wallpaper {
   position: absolute;
   inset: 0;
@@ -1310,9 +1322,9 @@
 
 .folder-panel {
   /* 四边等距的账（以图标"盒"边缘计，标签算在留白里，和 iOS 一致）：
-     侧距 = (212 - 2×58) / 3 = 32；上距 = padding-top 32；
-     下距 = 行内标签区 26 + padding-bottom 6 = 32。改尺寸要一起改。 */
-  width: min(212px, 78%);
+     3×3 后侧距 = (236 - 3×58) / 4 ≈ 15.5 → 取 16；宽度 236px。
+     上距 = padding-top 16；下距 = 行内标签区 26 + padding-bottom 6。改尺寸要一起改。 */
+  width: min(236px, 82%);
   border-radius: 30px;
   padding: 0;
   /* 扁平材质：面板底色直接用图标底色本身——文件夹是"放大的图标盒"，
@@ -1388,12 +1400,14 @@
   flex: 0 0 100%;
   scroll-snap-align: center;
   display: grid;
-  /* 列宽定死为图标宽，space-evenly 让左边距=列间距=右边距，四向留白统一 */
-  grid-template-columns: repeat(2, 58px);
-  grid-template-rows: repeat(2, minmax(84px, auto));
+  /* 列宽定死为图标宽，space-evenly 让左边距=列间距=右边距，四向留白统一。
+     3×3 九宫格：一页放 9 个，文件夹成员多时不再两页两页地翻。 */
+  grid-template-columns: repeat(3, 58px);
+  grid-template-rows: repeat(3, minmax(84px, auto));
   justify-content: space-evenly;
   row-gap: 4px;
-  padding: 32px 0 6px;
+  /* 3×3：上下留白从 32 收到 16，整页高度可控 */
+  padding: 16px 0 6px;
   align-items: start;
 }
 

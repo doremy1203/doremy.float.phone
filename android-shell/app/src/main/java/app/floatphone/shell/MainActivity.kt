@@ -4,17 +4,24 @@ import android.content.pm.ActivityInfo
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.MediaPlayer
 import android.media.MediaScannerConnection
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -92,6 +99,13 @@ class MainActivity : AppCompatActivity() {
          * 只需要管一个开关。渠道一旦创建过，后建的只更新名称/描述，不会重置用户选择。
          */
         const val CH_MESSAGES = "shell_messages"
+        /** 本地音乐播放的媒体通知渠道（出现在通知栏/控制中心的媒体播控）。 */
+        const val CH_LOCAL_MUSIC = "local_music_playback"
+        const val LOCAL_MUSIC_NOTIF_ID = 9
+        const val ACTION_LOCAL_MUSIC_TOGGLE = "app.floatphone.shell.local_music_toggle"
+        const val ACTION_LOCAL_MUSIC_NEXT = "app.floatphone.shell.local_music_next"
+        const val ACTION_LOCAL_MUSIC_PREV = "app.floatphone.shell.local_music_prev"
+        const val ACTION_LOCAL_MUSIC_STOP = "app.floatphone.shell.local_music_stop"
         @Volatile var isForeground: Boolean = false
     private var lastSignaledPending = ""
             private set
@@ -221,6 +235,32 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var nativeSpeechRecognizer: SpeechRecognizer? = null
     private var nativeSpeechGeneration = 0
+    /** 角色工具播放手机本地音乐文件用的播放器；一次只放一首。 */
+    private var localMusicPlayer: MediaPlayer? = null
+    private var localMusicPath: String? = null
+    private var localMusicTitle = ""
+    private var localMusicArtist = ""
+    private var localMusicAlbum = ""
+    private var localMusicDuration = 0L
+    private var localMusicQueue: List<LocalMusicQueueItem> = emptyList()
+    private var localMusicQueueIndex = -1
+    private var localMusicSession: MediaSession? = null
+    private data class LocalMusicQueueItem(val path: String, val title: String, val artist: String, val album: String, val duration: Long)
+    private val localMusicActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_LOCAL_MUSIC_TOGGLE -> if (localMusicPlayer?.isPlaying == true) pauseLocalMusicInternal() else resumeLocalMusicInternal()
+                ACTION_LOCAL_MUSIC_NEXT -> playNextLocalMusicInternal()
+                ACTION_LOCAL_MUSIC_PREV -> playPreviousLocalMusicInternal()
+                ACTION_LOCAL_MUSIC_STOP -> stopLocalMusicInternal()
+            }
+        }
+    }
+    /** 问卷代答用的隐藏 WebView：保留登录态，一次只跑一个任务。 */
+    private var surveyAgentView: WebView? = null
+    private var surveyAgentFinished = false
+    @Volatile
+    private var surveyAgentBusy = false
     private var nativeSpeechPendingLang: String? = null
 
     // Native custom view used by HTML5 video players embedded in the WebView.
@@ -311,6 +351,25 @@ class MainActivity : AppCompatActivity() {
         stepPermissionGranted = granted
         // 刚拿到权限就挂上传感器：下一次采样就能读到值，用户不必重启 App
         if (granted) PerceptionBridge.attachStepSensor(this)
+    }
+
+    /**
+     * 本地音乐读取权限的申请结果回调。
+     * 与定位/日历同一套路：结果由 localMusicPermissionGranted() 实时查询，
+     * 网页轮询确认后再搜索，壳不替网页做判断。
+     */
+    private val localMusicPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    /** Android 13+ 用 READ_MEDIA_AUDIO，12 及以下用 READ_EXTERNAL_STORAGE。 */
+    private fun localMusicPermissionGranted(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
     }
 
     /** 拉取远程头像用；超时压短，头像拿不到就退回默认图标，不能拖住通知。 */
@@ -523,6 +582,17 @@ private val sharedVideoClient: OkHttpClient by lazy {
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(75, TimeUnit.SECONDS)
+        .build()
+}
+
+/** 问卷解析兜底：用手机自己的网络取网页（服务器 IP 被站点限流时仍可用）。 */
+private val webFetchClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .build()
 }
 
@@ -1082,6 +1152,203 @@ private fun resolveSharedVideoWithWebView(rawUrl: String, callback: (Result<Cach
     resolverView.loadUrl(rawUrl)
 }
 
+// ── 问卷代答：隐藏 WebView + 页面内通用脚本 ──────────────────────────
+
+private fun destroySurveyAgentView() {
+    surveyAgentFinished = true
+    val view = surveyAgentView ?: return
+    surveyAgentView = null
+    runCatching { view.stopLoading() }
+    runCatching { (view.parent as? android.view.ViewGroup)?.removeView(view) }
+    runCatching { view.destroy() }
+}
+
+/**
+ * 打开一个问卷页，等 JS 渲染后注入通用脚本：
+ *  · extract：自动点开始、逐页收集正文（最后一页不提交）
+ *  · submit：按 planJson 里的 {q,o} 逐页选择，最后提交并读结果页
+ * 结果通过 callback 回传 JSON 字符串。
+ */
+@SuppressLint("SetJavaScriptEnabled")
+private fun startSurveyAgent(url: String, mode: String, planJson: String, callback: (String) -> Unit) {
+    if (!::rootContainer.isInitialized) {
+        callback(JSONObject().put("ok", false).put("error", "页面未初始化").toString())
+        return
+    }
+    destroySurveyAgentView()
+    surveyAgentFinished = false
+    val view = WebView(this)
+    surveyAgentView = view
+    val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    var agentStarted = false
+    var startClicked = false
+    var agentPageUrl = ""
+    fun finish(result: String) {
+        if (surveyAgentFinished) return
+        surveyAgentFinished = true
+        handler.removeCallbacksAndMessages(view)
+        destroySurveyAgentView()
+        callback(result)
+    }
+    fun startAgentIfNeeded(delayMs: Long) {
+        if (surveyAgentFinished || agentStarted) return
+        agentStarted = true
+        agentPageUrl = view.url ?: ""
+        view.postDelayed({
+            if (!surveyAgentFinished) {
+                injectSurveyAgent(view, planJson, mode) { result -> finish(result) }
+            }
+        }, delayMs)
+    }
+    view.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        databaseEnabled = true
+        mediaPlaybackRequiresUserGesture = false
+        allowFileAccess = false
+        allowContentAccess = false
+        mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    }
+    CookieManager.getInstance().setAcceptCookie(true)
+    CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+    view.alpha = 0.01f
+    view.isFocusable = false
+    view.isFocusableInTouchMode = false
+    rootContainer.addView(view, FrameLayout.LayoutParams(1, 1))
+    view.webViewClient = object : WebViewClient() {
+        override fun onPageFinished(v: WebView, finishedUrl: String?) {
+            if (surveyAgentFinished) return
+            if (mode == "read") {
+                v.postDelayed({
+                    if (surveyAgentFinished) return@postDelayed
+                    val reader = SURVEY_RESULT_JS.replace("__MODE__", JSONObject.quote("read"))
+                    v.evaluateJavascript(reader) { encoded ->
+                        val decoded = runCatching {
+                            org.json.JSONTokener(encoded ?: "null").nextValue() as? String
+                        }.getOrNull()
+                        finish(decoded ?: JSONObject().put("ok", false).put("error", "结果页读取失败").toString())
+                    }
+                }, 2400L)
+                return
+            }
+            if (agentStarted) {
+                // 最后一题点完可能直接跳到结果页：原脚本已被销毁，改从新页面读结果。
+                val currentUrl = v.url ?: ""
+                if (currentUrl.isNotEmpty() && agentPageUrl.isNotEmpty() && currentUrl != agentPageUrl) {
+                    v.postDelayed({
+                        if (surveyAgentFinished) return@postDelayed
+                        val collector = SURVEY_RESULT_JS.replace("__MODE__", JSONObject.quote(mode))
+                        v.evaluateJavascript(collector) { encoded ->
+                            val decoded = runCatching {
+                                org.json.JSONTokener(encoded ?: "null").nextValue() as? String
+                            }.getOrNull()
+                            finish(decoded ?: JSONObject().put("ok", false).put("error", "结果页读取失败").toString())
+                        }
+                    }, 2200L)
+                }
+                return
+            }
+            if (startClicked) {
+                // 已经点过「开始/重新测试」，这多半是跳转后的测试页：直接注入完整脚本。
+                startAgentIfNeeded(1200L)
+                return
+            }
+            // 第一页可能只是介绍页或结果页：先点「开始/重新测试」，等跳转后再跑完整脚本。
+            v.evaluateJavascript(SURVEY_START_JS) { encoded ->
+                if (surveyAgentFinished) return@evaluateJavascript
+                val clicked = encoded?.trim()?.trim('"') == "true"
+                if (clicked) {
+                    startClicked = true
+                    val clickedUrl = v.url
+                    // 不跳转的 SPA 也要继续：4 秒后若 URL 没变，就在当前页启动。
+                    v.postDelayed({
+                        if (!surveyAgentFinished && !agentStarted && v.url == clickedUrl) {
+                            startAgentIfNeeded(0L)
+                        }
+                    }, 4000L)
+                } else {
+                    startAgentIfNeeded(1200L)
+                }
+            }
+        }
+        override fun onReceivedError(v: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+            if (request.isForMainFrame) {
+                finish(JSONObject().put("ok", false).put("error", "页面加载失败：" + error.description).toString())
+            }
+        }
+    }
+    handler.postDelayed({
+        if (!surveyAgentFinished) finish(JSONObject().put("ok", false).put("error", "页面处理超时（75 秒）").toString())
+    }, 75_000L)
+    view.loadUrl(url)
+}
+
+/** 把问卷结果回传给主 WebView（异步；主页面 JS 线程此时是空闲的）。 */
+private fun deliverSurveyResultToPage(result: String) {
+    if (!::webView.isInitialized) return
+    val target = webView
+    target.post {
+        runCatching {
+            target.evaluateJavascript(
+                "window.__onSurveyAgentResult && window.__onSurveyAgentResult(" + JSONObject.quote(result) + ")",
+                null,
+            )
+        }
+    }
+}
+
+/** 把隐藏页面的翻页/作答进度回传主页面（百分比由前端换算）。 */
+private fun deliverSurveyProgressToPage(progressJson: String) {
+    if (!::webView.isInitialized) return
+    val target = webView
+    target.post {
+        runCatching {
+            target.evaluateJavascript(
+                "window.__onSurveyAgentProgress && window.__onSurveyAgentProgress(" + JSONObject.quote(progressJson) + ")",
+                null,
+            )
+        }
+    }
+}
+
+private fun injectSurveyAgent(view: WebView, planJson: String, mode: String, callback: (String) -> Unit) {
+    val script = SURVEY_AGENT_JS
+        .replace("__PLAN__", JSONObject.quote(planJson))
+        .replace("__MODE__", JSONObject.quote(mode))
+    val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    var attempts = 0
+    fun poll() {
+        if (surveyAgentFinished || surveyAgentView !== view) return
+        runCatching {
+            view.evaluateJavascript("window.__qnAgentProgress || ''") { encoded ->
+                val progress = runCatching { org.json.JSONTokener(encoded ?: "null").nextValue() as? String }.getOrNull()
+                if (!progress.isNullOrBlank()) deliverSurveyProgressToPage(progress)
+            }
+        }
+        runCatching {
+            view.evaluateJavascript("window.__qnAgentResult") { encoded ->
+                val decoded = runCatching { org.json.JSONTokener(encoded ?: "null").nextValue() as? String }.getOrNull()
+                if (!decoded.isNullOrBlank()) {
+                    callback(decoded)
+                    return@evaluateJavascript
+                }
+                attempts += 1
+                if (attempts > 90) {
+                    callback(JSONObject().put("ok", false).put("error", "页面脚本执行超时").toString())
+                } else {
+                    handler.postDelayed({ poll() }, 700L)
+                }
+            }
+        }.onFailure {
+            callback(JSONObject().put("ok", false).put("error", it.message ?: "页面脚本执行失败").toString())
+        }
+    }
+    runCatching { view.evaluateJavascript(script, null) }
+        .onFailure { callback(JSONObject().put("ok", false).put("error", it.message ?: "无法注入页面脚本").toString()) }
+    handler.postDelayed({ poll() }, 1500L)
+}
+
 private fun pruneCachedSharedVideos() {
     val directory = sharedVideoCacheDir()
     if (!directory.exists()) return
@@ -1125,6 +1392,20 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ensureLocalMusicChannel()
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                localMusicActionReceiver,
+                IntentFilter().apply {
+                    addAction(ACTION_LOCAL_MUSIC_TOGGLE)
+                    addAction(ACTION_LOCAL_MUSIC_NEXT)
+                    addAction(ACTION_LOCAL_MUSIC_PREV)
+                    addAction(ACTION_LOCAL_MUSIC_STOP)
+                },
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
         pruneCachedSharedVideos()
         installNativeCrashRecorder()
 
@@ -1589,11 +1870,207 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             runCatching { CallOverlayService.onHostForeground() }
             runCatching { CheckInService.onHostForeground(this) }
             runCatching { BackgroundEnhancementManager.onHostForeground(this) }
+            runCatching { DualPetOverlayService.restoreIfEnabled(this) }
         }
     }
 
+    private fun ensureLocalMusicChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        runCatching {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CH_LOCAL_MUSIC, "本地音乐播放", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "角色在手机本地播放音乐时的媒体播控"
+                    setShowBadge(false)
+                },
+            )
+        }
+    }
+
+    private fun ensureLocalMusicSession(): MediaSession {
+        localMusicSession?.let { return it }
+        val session = MediaSession(this, "FloatLocalMusic")
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() { resumeLocalMusicInternal() }
+            override fun onPause() { pauseLocalMusicInternal() }
+            override fun onSkipToNext() { playNextLocalMusicInternal() }
+            override fun onSkipToPrevious() { playPreviousLocalMusicInternal() }
+            override fun onStop() { stopLocalMusicInternal() }
+            override fun onSeekTo(pos: Long) {
+                runCatching { localMusicPlayer?.seekTo(pos.toInt()) }
+                updateLocalMusicMediaState()
+            }
+        })
+        session.isActive = true
+        localMusicSession = session
+        return session
+    }
+
+    private fun localMusicActionPending(action: String): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        action.hashCode(),
+        Intent(action).setPackage(packageName),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    /** 同步 MediaSession 元数据/播放状态，并刷新通知栏/控制中心的媒体播控卡。 */
+    private fun updateLocalMusicMediaState() {
+        val session = ensureLocalMusicSession()
+        val player = localMusicPlayer
+        val playing = player?.isPlaying == true
+        val position = player?.currentPosition?.toLong() ?: 0L
+        val duration = (player?.duration?.takeIf { it > 0 }?.toLong()) ?: localMusicDuration
+        session.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, localMusicTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, localMusicArtist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, localMusicAlbum)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, duration)
+                .build(),
+        )
+        val state = when {
+            player == null -> PlaybackState.STATE_STOPPED
+            playing -> PlaybackState.STATE_PLAYING
+            else -> PlaybackState.STATE_PAUSED
+        }
+        session.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE
+                        or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                        or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP,
+                )
+                .setState(state, position, if (playing) 1f else 0f)
+                .build(),
+        )
+        if (localMusicTitle.isBlank()) {
+            runCatching { getSystemService(NotificationManager::class.java).cancel(LOCAL_MUSIC_NOTIF_ID) }
+            return
+        }
+        ensureLocalMusicChannel()
+        val subtitle = listOf(localMusicArtist, localMusicAlbum).filter { it.isNotBlank() }.joinToString(" · ")
+        val builder = Notification.Builder(this, CH_LOCAL_MUSIC)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(localMusicTitle)
+            .setContentText(subtitle)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    0,
+                    Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+            .setOngoing(playing)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_previous, "上一首", localMusicActionPending(ACTION_LOCAL_MUSIC_PREV)).build())
+            .addAction(
+                Notification.Action.Builder(
+                    if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                    if (playing) "暂停" else "播放",
+                    localMusicActionPending(ACTION_LOCAL_MUSIC_TOGGLE),
+                ).build(),
+            )
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_next, "下一首", localMusicActionPending(ACTION_LOCAL_MUSIC_NEXT)).build())
+            .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
+        runCatching { getSystemService(NotificationManager::class.java).notify(LOCAL_MUSIC_NOTIF_ID, builder.build()) }
+    }
+
+    private fun releaseLocalMusicPlayer(keepMetadata: Boolean = false) {
+        runCatching {
+            localMusicPlayer?.let { player ->
+                if (player.isPlaying) player.stop()
+                player.release()
+            }
+        }
+        localMusicPlayer = null
+        localMusicPath = null
+        if (!keepMetadata) {
+            localMusicTitle = ""
+            localMusicArtist = ""
+            localMusicAlbum = ""
+            localMusicDuration = 0L
+            localMusicQueueIndex = -1
+            runCatching { updateLocalMusicMediaState() }
+            runCatching { getSystemService(NotificationManager::class.java).cancel(LOCAL_MUSIC_NOTIF_ID) }
+        }
+    }
+
+    private fun playLocalMusicInternal(item: LocalMusicQueueItem) {
+        releaseLocalMusicPlayer(keepMetadata = true)
+        localMusicTitle = item.title
+        localMusicArtist = item.artist
+        localMusicAlbum = item.album
+        localMusicDuration = item.duration
+        val player = MediaPlayer()
+        player.setAudioAttributes(
+            android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build(),
+        )
+        player.setDataSource(item.path)
+        player.prepare()
+        player.start()
+        player.setOnCompletionListener { playNextLocalMusicInternal(auto = true) }
+        localMusicPlayer = player
+        localMusicPath = item.path
+        val found = localMusicQueue.indexOfFirst { it.path == item.path }
+        if (found >= 0) localMusicQueueIndex = found
+        updateLocalMusicMediaState()
+    }
+
+    private fun playNextLocalMusicInternal(auto: Boolean = false) {
+        if (localMusicQueue.isEmpty()) {
+            stopLocalMusicInternal()
+            return
+        }
+        val nextIndex = localMusicQueueIndex + 1
+        if (nextIndex >= localMusicQueue.size) {
+            if (auto) {
+                stopLocalMusicInternal()
+            } else {
+                playLocalMusicInternal(localMusicQueue[0])
+            }
+            return
+        }
+        playLocalMusicInternal(localMusicQueue[nextIndex])
+    }
+
+    private fun playPreviousLocalMusicInternal() {
+        if (localMusicQueue.isEmpty()) {
+            stopLocalMusicInternal()
+            return
+        }
+        val prevIndex = if (localMusicQueueIndex <= 0) localMusicQueue.size - 1 else localMusicQueueIndex - 1
+        playLocalMusicInternal(localMusicQueue[prevIndex])
+    }
+
+    private fun pauseLocalMusicInternal(): Boolean {
+        val player = localMusicPlayer ?: return false
+        runCatching { if (player.isPlaying) player.pause() }
+        updateLocalMusicMediaState()
+        return true
+    }
+
+    private fun resumeLocalMusicInternal(): Boolean {
+        val player = localMusicPlayer ?: return false
+        runCatching { if (!player.isPlaying) player.start() }
+        updateLocalMusicMediaState()
+        return true
+    }
+
+    private fun stopLocalMusicInternal() {
+        releaseLocalMusicPlayer(keepMetadata = true)
+        runCatching { updateLocalMusicMediaState() }
+        runCatching { getSystemService(NotificationManager::class.java).cancel(LOCAL_MUSIC_NOTIF_ID) }
+    }
     override fun onDestroy() {
         runCatching { abandonCallAudioFocusInternal() }
+        runCatching { unregisterReceiver(localMusicActionReceiver) }
+        runCatching { releaseLocalMusicPlayer() }
+        runCatching { localMusicSession?.release(); localMusicSession = null }
+        runCatching { destroySurveyAgentView() }
         HarnessAgent.stop()
         // Recovery mode intentionally returns before creating a WebView. Keep its
         // lifecycle safe: touching a lateinit WebView here would crash the recovery UI.
@@ -1750,6 +2227,292 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
     inner class ShellBridge {
         @JavascriptInterface
         fun getVersion(): String = VERSION
+
+        /** 用户开启桌宠后，用原生前台服务托管系统级悬浮窗；不随 Activity/WebView 生命周期隐藏。 */
+        @JavascriptInterface
+        fun setDualPetEnabled(enabled: Boolean): Boolean {
+            if (!isTrustedShellPage()) return false
+            DualPetOverlayService.setDesiredEnabled(this@MainActivity, enabled)
+            if (!enabled) return true
+            if (!Settings.canDrawOverlays(this@MainActivity)) {
+                runOnUiThread {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    }
+                }
+                return false
+            }
+            return DualPetOverlayService.start(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setDualPetConfigJson(json: String) {
+            if (isTrustedShellPage()) runCatching { DualPetOverlayService.updateConfig(this@MainActivity, json) }
+        }
+
+        @JavascriptInterface
+        fun setDualPetOverlaySuppressed(suppressed: Boolean) {
+            if (isTrustedShellPage()) DualPetOverlayService.setEditorSuppressed(this@MainActivity, suppressed)
+        }
+
+        @JavascriptInterface
+        fun isDualPetOverlayRunning(): Boolean = isTrustedShellPage() && DualPetOverlayService.isRunning()
+
+        @JavascriptInterface
+        fun getDualPetConfigJson(): String = if (isTrustedShellPage()) DualPetOverlayService.getConfigJson(this@MainActivity) else "{}"
+
+        /** Read durable native pet events; they are removed only after JS dispatch succeeds. */
+        @JavascriptInterface
+        fun getPendingDualPetEvents(): String =
+            if (isTrustedShellPage()) DualPetOverlayService.getPendingEvents(this@MainActivity) else "[]"
+
+        @JavascriptInterface
+        fun acknowledgeDualPetEvents(idsJson: String): Boolean =
+            isTrustedShellPage() && DualPetOverlayService.acknowledgePendingEvents(this@MainActivity, idsJson)
+
+
+        // ── 本地音乐：MediaStore 搜索 + 内置播放器播放（角色工具用） ──
+
+        /** 是否已授予读取本地音频的权限。 */
+        @JavascriptInterface
+        fun hasLocalMusicPermission(): Boolean = isTrustedShellPage() && localMusicPermissionGranted()
+
+        /**
+         * 申请读取本地音频的权限。
+         * 返回 true 表示现在就已授权；false 表示弹出了系统对话框，结果由
+         * hasLocalMusicPermission() 轮询确认——申请是异步的。
+         */
+        @JavascriptInterface
+        fun requestLocalMusicPermission(): Boolean {
+            if (!isTrustedShellPage()) return false
+            if (localMusicPermissionGranted()) return true
+            val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_AUDIO
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            runOnUiThread { runCatching { localMusicPermissionLauncher.launch(permission) } }
+            return false
+        }
+
+        /** 按歌名/歌手关键词搜手机音频文件，返回前 10 条 JSON 数组。 */
+        @JavascriptInterface
+        fun listLocalMusic(query: String): String {
+            if (!isTrustedShellPage()) return "[]"
+            if (!localMusicPermissionGranted()) {
+                runOnUiThread { runCatching { localMusicPermissionLauncher.launch(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_AUDIO
+                    else Manifest.permission.READ_EXTERNAL_STORAGE
+                ) } }
+                return "[]"
+            }
+            return runCatching {
+                val trimmed = query.trim()
+                val selection = if (trimmed.isEmpty()) null else "(title LIKE ? OR artist LIKE ?)"
+                val args = if (trimmed.isEmpty()) null else arrayOf("%$trimmed%", "%$trimmed%")
+                val projection = arrayOf(
+                    MediaStore.Audio.Media._ID,
+                    MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.ALBUM,
+                    MediaStore.Audio.Media.DATA,
+                    MediaStore.Audio.Media.DURATION,
+                )
+                val out = org.json.JSONArray()
+                contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    MediaStore.Audio.Media.TITLE + " ASC",
+                )?.use { cursor ->
+                    while (cursor.moveToNext() && out.length() < 10) {
+                        out.put(JSONObject()
+                            .put("title", cursor.getString(1) ?: "")
+                            .put("artist", cursor.getString(2) ?: "")
+                            .put("album", cursor.getString(3) ?: "")
+                            .put("path", cursor.getString(4) ?: "")
+                            .put("duration", cursor.getLong(5)))
+                    }
+                }
+                out.toString()
+            }.onFailure {
+                android.util.Log.w("FloatShell", "listLocalMusic query failed: " + (it.message ?: it.javaClass.simpleName))
+            }.getOrDefault("[]")
+        }
+
+        /**
+         * 分页/随机浏览本地音乐库：返回 {ok,total,offset,limit,random,tracks}。
+         * 角色可以按 total 一页页翻完整个曲库，也可以随机抽一批。
+         */
+        @JavascriptInterface
+        fun listLocalMusicPage(query: String, limit: Int, offset: Int, random: Boolean): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("error", "untrusted").toString()
+            if (!localMusicPermissionGranted()) {
+                runOnUiThread { runCatching { localMusicPermissionLauncher.launch(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_AUDIO
+                    else Manifest.permission.READ_EXTERNAL_STORAGE
+                ) } }
+                return JSONObject().put("ok", false).put("error", "需要允许读取本地音频").put("tracks", org.json.JSONArray()).toString()
+            }
+            return runCatching {
+                val safeLimit = limit.coerceIn(1, 50)
+                val safeOffset = offset.coerceAtLeast(0)
+                val trimmed = query.trim()
+                val selection = if (trimmed.isEmpty()) null else "(title LIKE ? OR artist LIKE ?)"
+                val args = if (trimmed.isEmpty()) null else arrayOf("%$trimmed%", "%$trimmed%")
+                val projection = arrayOf(
+                    MediaStore.Audio.Media._ID,
+                    MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.ALBUM,
+                    MediaStore.Audio.Media.DATA,
+                    MediaStore.Audio.Media.DURATION,
+                )
+                val all = mutableListOf<JSONObject>()
+                var total = 0
+                contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    MediaStore.Audio.Media.TITLE + " ASC",
+                )?.use { cursor ->
+                    total = cursor.count
+                    while (cursor.moveToNext() && all.size < 5000) {
+                        all.add(JSONObject()
+                            .put("title", cursor.getString(1) ?: "")
+                            .put("artist", cursor.getString(2) ?: "")
+                            .put("album", cursor.getString(3) ?: "")
+                            .put("path", cursor.getString(4) ?: "")
+                            .put("duration", cursor.getLong(5)))
+                    }
+                }
+                val ordered = if (random) all.shuffled() else all
+                val page = ordered.drop(safeOffset).take(safeLimit)
+                val out = org.json.JSONArray()
+                page.forEach { out.put(it) }
+                JSONObject()
+                    .put("ok", true)
+                    .put("total", total)
+                    .put("offset", safeOffset)
+                    .put("limit", safeLimit)
+                    .put("random", random)
+                    .put("tracks", out)
+                    .toString()
+            }.onFailure {
+                android.util.Log.w("FloatShell", "listLocalMusicPage query failed: " + (it.message ?: it.javaClass.simpleName))
+            }.getOrElse {
+                JSONObject().put("ok", false).put("error", (it.message ?: it.javaClass.simpleName).take(200)).put("tracks", org.json.JSONArray()).toString()
+            }
+        }
+
+        /** 设置当前本地播放队列；控制中心/自动连播用。 */
+        @JavascriptInterface
+        fun setLocalMusicQueue(queueJson: String): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("error", "untrusted").toString()
+            return runCatching {
+                val array = org.json.JSONArray(queueJson)
+                val items = mutableListOf<LocalMusicQueueItem>()
+                for (index in 0 until array.length()) {
+                    val item = array.optJSONObject(index) ?: continue
+                    val path = item.optString("path")
+                    if (path.isBlank()) continue
+                    items.add(
+                        LocalMusicQueueItem(
+                            path = path,
+                            title = item.optString("title"),
+                            artist = item.optString("artist"),
+                            album = item.optString("album"),
+                            duration = item.optLong("duration"),
+                        ),
+                    )
+                }
+                localMusicQueue = items
+                localMusicQueueIndex = items.indexOfFirst { it.path == localMusicPath }.let { if (it >= 0) it else -1 }
+                updateLocalMusicMediaState()
+                JSONObject().put("ok", true).put("total", items.size).toString()
+            }.getOrElse {
+                JSONObject().put("ok", false).put("error", (it.message ?: it.javaClass.simpleName).take(200)).toString()
+            }
+        }
+
+        /** 当前本地播放状态：角色用它知道现在在播什么、播放到哪、下一首是谁。 */
+        @JavascriptInterface
+        fun getLocalMusicState(): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("error", "untrusted").toString()
+            val player = localMusicPlayer
+            return JSONObject()
+                .put("ok", true)
+                .put("playing", player?.isPlaying == true)
+                .put("title", localMusicTitle)
+                .put("artist", localMusicArtist)
+                .put("album", localMusicAlbum)
+                .put("path", localMusicPath ?: "")
+                .put("position", player?.currentPosition ?: 0)
+                .put("duration", player?.duration ?: localMusicDuration.toInt())
+                .put("index", localMusicQueueIndex)
+                .put("total", localMusicQueue.size)
+                .toString()
+        }
+
+        /** 播放一个本地音频文件（绝对路径）。会停掉上一个，并更新媒体播控。 */
+        @JavascriptInterface
+        fun playLocalMusic(path: String, title: String, artist: String, album: String): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("error", "untrusted").toString()
+            return runCatching {
+                val matched = localMusicQueue.firstOrNull { it.path == path }
+                val item = matched ?: LocalMusicQueueItem(path, title, artist, album, 0L)
+                if (localMusicQueue.isEmpty()) localMusicQueue = listOf(item)
+                playLocalMusicInternal(item)
+                JSONObject().put("ok", true).put("title", item.title).toString()
+            }.getOrElse {
+                runCatching { releaseLocalMusicPlayer() }
+                JSONObject().put("ok", false).put("error", (it.message ?: it.javaClass.simpleName).take(200)).toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun pauseLocalMusic(): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("playing", false).toString()
+            val paused = pauseLocalMusicInternal()
+            return JSONObject().put("ok", true).put("playing", paused).toString()
+        }
+
+        @JavascriptInterface
+        fun resumeLocalMusic(): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("resumed", false).toString()
+            val resumed = resumeLocalMusicInternal()
+            return JSONObject().put("ok", true).put("resumed", resumed).toString()
+        }
+
+        @JavascriptInterface
+        fun stopLocalMusic(): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).toString()
+            stopLocalMusicInternal()
+            return JSONObject().put("ok", true).toString()
+        }
+
+        /** 拉起第三方音乐播放器做关键词播放搜索：优先 QQ 音乐，失败回落系统默认音乐应用。 */
+        @JavascriptInterface
+        fun playFromMusicSearch(query: String): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("error", "untrusted").toString()
+            val search = { pkg: String? ->
+                val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                    putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/audio")
+                    putExtra(MediaStore.EXTRA_MEDIA_TITLE, query)
+                    putExtra("query", query)
+                    pkg?.let { setPackage(it) }
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { startActivity(intent); true }.getOrDefault(false)
+            }
+            val via = if (search("com.tencent.qqmusic")) "qq"
+            else if (search(null)) "system"
+            else "none"
+            return JSONObject().put("ok", via != "none").put("via", via).toString()
+        }
+
 
         /** TTS 发声时临时申请可 duck 的焦点；不在整个通话期间独占音频。 */
         @JavascriptInterface
@@ -1938,7 +2701,12 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
         /** 设备状态快照 JSON：{ battery:{percent,charging}, network:{type,metered} }。 */
         @JavascriptInterface
-        fun getPerceptionSnapshot(): String = perception.snapshotJson()
+        fun getPerceptionSnapshot(): String {
+            val snapshot = perception.snapshotJson()
+            // 网页仍在正常采样时由网页引擎负责阈值/限流；原生闹钟只接管 WebView 停止采样后的空窗。
+            runCatching { NativeRealityStateMonitor.observeWebSnapshot(this@MainActivity, snapshot) }
+            return snapshot
+        }
 
         /** 包名 → 应用显示名；取不到返回空串。 */
         @JavascriptInterface
@@ -1978,11 +2746,16 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                 .putInt("thresholdMinutes", threshold)
                 .putInt("usageSignalMinutes", config.optInt("usageSignalMinutes", 60).coerceIn(0, 720))
                 .putString("usageOverrides", config.optJSONArray("usageOverrides")?.toString() ?: "[]")
+                .putBoolean("batteryEnabled", config.optBoolean("batteryEnabled", false))
+                .putBoolean("networkEnabled", config.optBoolean("networkEnabled", false))
+                .putInt("batteryLowPercent", config.optInt("batteryLowPercent", 20).coerceIn(1, 99))
+                .putInt("batteryStepPercent", config.optInt("batteryStepPercent", 5).coerceIn(1, 50))
                 .putString("ruleFilters", config.optJSONArray("ruleFilters")?.toString() ?: "[]")
                 .putString("targetPackage", config.optString("targetPackage", "").take(160))
                 .putString("targetFilter", config.optString("targetFilter", "").take(160))
                 .putLong("updatedAt", System.currentTimeMillis())
                 .apply()
+            NativeRealityStateMonitor.configure(this@MainActivity)
             true
         } catch (_: Throwable) {
             false
@@ -1991,7 +2764,21 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         /** 将现实桥规则同步到本机执行器；规则和事件保存在应用私有存储。 */
         @JavascriptInterface
         fun configureNativeRealityBridge(json: String): Boolean =
-            NativeRealityBridge.configure(this@MainActivity, json)
+            isTrustedShellPage() && NativeRealityBridge.configure(this@MainActivity, json)
+
+        /** 将 WebView 产生的纯本地延迟规则交给持久化 AlarmManager。 */
+        @JavascriptInterface
+        fun scheduleNativeRealityDelay(ruleId: String, type: String, payload: String, eventId: String, dueAt: Long): Boolean {
+            if (!isTrustedShellPage()) return false
+            return NativeRealityBridge.scheduleDelayedFromWeb(
+                this@MainActivity,
+                ruleId.take(160),
+                type.take(120),
+                payload.take(1200),
+                eventId.take(200),
+                dueAt,
+            )
+        }
 
         /** 读取本机现实桥执行流水，供网页诊断面板显示。 */
         @JavascriptInterface
@@ -2007,6 +2794,24 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         @JavascriptInterface
         fun acknowledgeNativeRealityBridgeMessages(idsJson: String): Boolean =
             NativeRealityBridge.acknowledgeChatMessages(this@MainActivity, idsJson)
+
+        /** 原生捕获、但需要网页/模型加工的待办事件（充电、电量、网络等）。 */
+        @JavascriptInterface
+        fun getPendingNativeRealityEvents(): String =
+            if (isTrustedShellPage()) NativeRealityBridge.pendingWebEvents(this@MainActivity) else "[]"
+
+        @JavascriptInterface
+        fun acknowledgeNativeRealityEvents(idsJson: String): Boolean =
+            isTrustedShellPage() && NativeRealityBridge.acknowledgeWebEvents(this@MainActivity, idsJson)
+
+        /** 全部原生信号（含未匹配规则）供现实桥「信号记录」展示，不直接触发聊天。 */
+        @JavascriptInterface
+        fun getPendingNativeRealitySignals(): String =
+            if (isTrustedShellPage()) NativeRealityBridge.pendingSignalFeed(this@MainActivity) else "[]"
+
+        @JavascriptInterface
+        fun acknowledgeNativeRealitySignals(idsJson: String): Boolean =
+            isTrustedShellPage() && NativeRealityBridge.acknowledgeSignalFeed(this@MainActivity, idsJson)
 
         /** 原生后台事件队列状态；只返回计数和时间，不暴露事件正文。 */
         @JavascriptInterface
@@ -2131,36 +2936,69 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         @JavascriptInterface
         fun focusLockStatus(): String = FocusLockService.status(this@MainActivity).toString()
 
-        /** 角色小手段：只锁一个应用，密码由网页侧角色工具按好感度揭示。 */
+        /** 角色小手段：锁定一个或多个应用，密码由网页侧角色工具按好感度揭示。 */
         @JavascriptInterface
         fun appLockStart(json: String): String = runCatching {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("reason", "untrusted").toString()
             val o = JSONObject(json)
-            PlayfulAppLockService.start(
-                this@MainActivity,
-                o.optString("target"),
-                o.optString("label"),
-                o.optString("charId"),
-                o.optString("charName"),
-                o.optString("avatar"),
-                o.optJSONObject("style")?.toString() ?: "{}",
-                o.optInt("durationMinutes", 30),
-                o.optString("sessionId"),
-            ).toString()
+            val targets = o.optJSONArray("targets")
+            if (targets != null && targets.length() > 0) {
+                val targetList = (0 until targets.length()).map { targets.optString(it) }
+                val labelsObject = o.optJSONObject("labels") ?: JSONObject()
+                val labels = targetList.associateWith { labelsObject.optString(it, it) }
+                PlayfulAppLockService.startTargets(
+                    this@MainActivity, targetList, labels, o.optString("charId"),
+                    o.optString("charName"), o.optString("avatar"),
+                    o.optJSONObject("style")?.toString() ?: "{}", o.optInt("durationMinutes", 30),
+                    o.optString("sessionId"),
+                ).toString()
+            } else {
+                PlayfulAppLockService.start(
+                    this@MainActivity, o.optString("target"), o.optString("label"),
+                    o.optString("charId"), o.optString("charName"), o.optString("avatar"),
+                    o.optJSONObject("style")?.toString() ?: "{}", o.optInt("durationMinutes", 30),
+                    o.optString("sessionId"),
+                ).toString()
+            }
         }.getOrElse { JSONObject().put("ok", false).put("reason", it.message ?: "小手段启动失败").toString() }
 
         @JavascriptInterface
-        fun appLockStop(): String = PlayfulAppLockService.stop(this@MainActivity).toString()
+        fun appLockSchedule(json: String): String = runCatching {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("reason", "untrusted").toString()
+            val o = JSONObject(json)
+            PlayfulAppLockScheduler.schedule(
+                this@MainActivity, o.optString("id"), o.optLong("startAt"), o.optLong("endAt"),
+                o.optString("targets", "[]"), o.optString("labels", "{}"), o.optString("charId"),
+                o.optString("charName"), o.optString("avatar"), o.optString("style", "{}"),
+                o.optString("sessionId"),
+            ).toString()
+        }.getOrElse { JSONObject().put("ok", false).put("reason", it.message ?: "定时锁应用失败").toString() }
+
+        @JavascriptInterface
+        fun appLockScheduleCancel(id: String): Boolean =
+            isTrustedShellPage() && PlayfulAppLockScheduler.cancel(this@MainActivity, id)
+
+        @JavascriptInterface
+        fun appLockStop(): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("reason", "untrusted").toString()
+            PlayfulAppLockScheduler.cancelAll(this@MainActivity)
+            return PlayfulAppLockService.stop(this@MainActivity).toString()
+        }
 
         @JavascriptInterface
         fun appLockTemporaryPass(minutes: Int): String =
-            PlayfulAppLockService.temporaryPass(this@MainActivity, minutes).toString()
+            if (isTrustedShellPage()) PlayfulAppLockService.temporaryPass(this@MainActivity, minutes).toString()
+            else JSONObject().put("ok", false).put("reason", "untrusted").toString()
 
         @JavascriptInterface
-        fun appLockStatus(): String = PlayfulAppLockService.status(this@MainActivity).toString()
+        fun appLockStatus(): String =
+            if (isTrustedShellPage()) PlayfulAppLockService.status(this@MainActivity).toString()
+            else JSONObject().put("ok", false).put("reason", "untrusted").toString()
 
         @JavascriptInterface
         fun appLockReveal(): String =
-            JSONObject().put("ok", true).put("password", PlayfulAppLockService.reveal(this@MainActivity)).toString()
+            if (isTrustedShellPage()) JSONObject().put("ok", true).put("password", PlayfulAppLockService.reveal(this@MainActivity)).toString()
+            else JSONObject().put("ok", false).put("reason", "untrusted").toString()
 
         /** 长时段定时锁机：到点由原生闹钟启动，Float 没开也能锁。 */
         @JavascriptInterface
@@ -3126,6 +3964,81 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             )
             true
             }.getOrDefault(false)
+        }
+
+        /**
+         * 用手机自己的网络取一个网页，返回 {ok,status,contentType,body}。
+         * 问卷解析首先走站点 API；站点服务器被目标站限流时，用这条路兜底。
+         * 只允许 http/https，正文最多 2MB。
+         */
+        @JavascriptInterface
+        fun fetchUrl(url: String): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).put("error", "untrusted").toString()
+            val uri = runCatching { java.net.URI(url) }.getOrNull()
+            val scheme = uri?.scheme?.lowercase()
+            if (uri == null || (scheme != "http" && scheme != "https")) {
+                return JSONObject().put("ok", false).put("error", "只支持 http/https 链接").toString()
+            }
+            return runCatching {
+                val request = okhttp3.Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
+                    .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
+                    .build()
+                webFetchClient.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty().take(2_000_000)
+                    JSONObject()
+                        .put("ok", response.isSuccessful)
+                        .put("status", response.code)
+                        .put("contentType", response.header("Content-Type") ?: "")
+                        .put("body", body)
+                        .toString()
+                }
+            }.getOrElse {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", (it.message ?: it.javaClass.simpleName).take(200))
+                    .toString()
+            }
+        }
+
+        /**
+         * 问卷代答（异步）：用隐藏 WebView 打开页面并执行通用脚本。
+         * mode=extract 收集题目页文本；mode=submit 按 planJson 的 [{q,o}] 选择并提交。
+         * 先返回 true，完成后通过 window.__onSurveyAgentResult(json) 回调主页面。
+         * 不能用同步返回：主 WebView 的 JS 线程会被桥调用阻塞，隐藏页面也跑不起来。
+         */
+        @JavascriptInterface
+        fun surveyAgentStart(url: String, mode: String, planJson: String): Boolean {
+            if (!isTrustedShellPage()) return false
+            val target = url.trim()
+            if (!target.startsWith("http://") && !target.startsWith("https://")) return false
+            if (planJson.length > 200_000) return false
+            if (surveyAgentBusy) {
+                deliverSurveyResultToPage(JSONObject().put("ok", false).put("error", "另一个问卷任务还在执行").toString())
+                return false
+            }
+            surveyAgentBusy = true
+            val normalizedMode = when (mode) {
+                "submit" -> "submit"
+                "read" -> "read"
+                else -> "extract"
+            }
+            runOnUiThread {
+                startSurveyAgent(target, normalizedMode, planJson) { result ->
+                    surveyAgentBusy = false
+                    deliverSurveyResultToPage(result)
+                }
+            }
+            return true
+        }
+
+        /** 取消当前问卷任务并销毁隐藏页面。 */
+        @JavascriptInterface
+        fun surveyAgentClose() {
+            if (!isTrustedShellPage()) return
+            runOnUiThread { destroySurveyAgentView() }
         }
     }
 

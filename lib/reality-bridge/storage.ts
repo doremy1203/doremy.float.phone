@@ -22,6 +22,9 @@ const BRIDGE_SHORTCUT_ACTIONS_KEY = "ai_phone_reality_bridge_shortcut_actions_v1
 const BRIDGE_RULE_RUNS_KEY = "ai_phone_reality_bridge_rule_runs_v1";
 const BRIDGE_SCREEN_CHAT_KEY = "ai_phone_reality_bridge_screen_chat_v1";
 const BRIDGE_EMAIL_READY_KEY = "ai_phone_reality_bridge_email_ready_v1";
+const BRIDGE_NATIVE_SYNC_KEY = "ai_phone_reality_bridge_native_sync_v1";
+/** Bump when the native rule payload changes shape; old markers then stop suppressing web runs. */
+const BRIDGE_NATIVE_SYNC_VERSION = 1;
 const FEED_LIMIT = 200;
 
 registerKvMigration(BRIDGE_RULES_KEY);
@@ -32,6 +35,36 @@ registerKvMigration(BRIDGE_SHORTCUT_ACTIONS_KEY);
 registerKvMigration(BRIDGE_RULE_RUNS_KEY);
 registerKvMigration(BRIDGE_SCREEN_CHAT_KEY);
 registerKvMigration(BRIDGE_EMAIL_READY_KEY);
+registerKvMigration(BRIDGE_NATIVE_SYNC_KEY);
+
+/**
+ * Records that the Android shell accepted the current native rule snapshot.
+ * The web scheduler only defers non-AI scheduled rules to the shell after this
+ * marker exists; otherwise it keeps running them itself, so upgrading users who
+ * have not opened the bridge page still get their alarms.
+ */
+export function markNativeBridgeSynced(): void {
+  kvSet(BRIDGE_NATIVE_SYNC_KEY, JSON.stringify({
+    at: Date.now(),
+    version: BRIDGE_NATIVE_SYNC_VERSION,
+  }));
+}
+
+export function clearNativeBridgeSynced(): void {
+  kvSet(BRIDGE_NATIVE_SYNC_KEY, "{}");
+}
+
+export function isNativeBridgeSynced(): boolean {
+  try {
+    const parsed = JSON.parse(kvGet(BRIDGE_NATIVE_SYNC_KEY) || "{}") as {
+      at?: number;
+      version?: number;
+    };
+    return Number(parsed.version) === BRIDGE_NATIVE_SYNC_VERSION && Number(parsed.at) > 0;
+  } catch {
+    return false;
+  }
+}
 
 export type BridgeSettings = {
   enabled: boolean;

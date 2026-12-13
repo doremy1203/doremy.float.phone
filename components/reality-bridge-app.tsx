@@ -6,6 +6,7 @@ import { loadCharacters } from "@/lib/character-storage";
 import { CLOUD_BACKUP_BUCKET, normalizeBackupUrl } from "@/lib/cloud-backup/config";
 import { pollRealityBridgeNow, REALITY_BRIDGE_FEED_UPDATED_EVENT } from "@/components/reality-bridge-scheduler";
 import { previewBridgeRuleText, testRunRule } from "@/lib/reality-bridge/engine";
+import { REALITY_BRIDGE_SIGNALS } from "@/lib/reality-bridge/defaults";
 import {
   bridgeConnection,
   clearBridgeFeed,
@@ -30,6 +31,8 @@ import {
   type ScreenChatSettings,
 } from "@/lib/reality-bridge/storage";
 import type { BridgeRule } from "@/lib/reality-bridge/types";
+import { defaultOfflineReplies } from "@/lib/reality-bridge/defaults";
+import { syncNativeRealityBridgeRules } from "@/lib/reality-bridge/native-sync";
 import { buildChatPromptMessages, sendLLMRequest } from "@/lib/chat-engine";
 import { loadChatContacts, loadChatMessages, loadChatSessions } from "@/lib/chat-storage";
 import { createShortcutCommand, loadRecentShortcutCommands, type ShortcutCommand } from "@/lib/shortcut-command-client";
@@ -42,7 +45,7 @@ import {
 } from "@/lib/personal-push-cloud";
 import { isValidShortcutEmailAddress, shortcutEmailSubjectTag } from "@/lib/shortcut-email";
 import { readPerceptionDiagnostics } from "@/lib/perception";
-import { RESERVED_INTERNAL_TOOL_NAMES } from "@/lib/internal-capability-storage";
+import { getInternalCapability, getInternalCapabilitySubToolDefinitions, RESERVED_INTERNAL_TOOL_NAMES } from "@/lib/internal-capability-storage";
 import { DEVICE_ACTION_LABEL, loadDeviceActionConfig, TOGGLEABLE_ACTIONS, hasDeviceActionBridge } from "@/lib/device-action";
 import { getEnabledTools } from "@/lib/tool-storage";
 
@@ -56,31 +59,6 @@ type ShortcutEmailStatus = {
   verificationExpiresAt?: string;
 };
 
-const OFFLINE_REPLY_PRESETS: Record<string, string[]> = {
-  "电量偏低": [
-    "电量已经不多啦，先找机会充会儿电，别等手机突然关机。",
-    "我看到电量快见底了，充电线在旁边的话先接上吧。",
-    "先提醒你一声：手机电量有点危险，记得补点电。"
-  ],
-  "长时间使用": [
-    "你已经盯着屏幕好一会儿啦，起来活动一下眼睛吧。",
-    "休息几分钟嘛，别把眼睛和自己都累着了。",
-    "我不是催你，只是想提醒你稍微歇一歇。"
-  ],
-  "应用用太久": [
-    "这个应用今天陪你太久啦，换换脑子、活动一下吧。",
-    "先歇一会儿怎么样？眼睛和肩膀都需要喘口气。",
-    "我看到你今天已经用很久了，别忘了给自己留点休息时间。"
-  ],
-};
-function defaultOfflineReplies(matchType: string): string[] {
-  return OFFLINE_REPLY_PRESETS[matchType] ?? [
-    "我注意到一件事，想跟你说一声：{signal}",
-    "欸，刚刚发生了这个情况：{signal}",
-    "先提醒你一下哦：{signal}"
-  ];
-};
-
 function newRule(): BridgeRule {
   return {
     id: `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -91,6 +69,35 @@ function newRule(): BridgeRule {
     actions: {},
     createdAt: new Date().toISOString(),
   };
+}
+
+/** One-click sample for 试跑: choose a payload that actually matches the rule,
+ *  especially for app-usage rules where a generic string cannot resolve an app. */
+function bridgeRuleTestSample(rule: BridgeRule): { type: string; payload: string } {
+  const app = rule.payloadFilter?.trim()
+    || (typeof rule.actions.tool?.args?.app === "string" && rule.actions.tool.args.app !== "{payload}"
+      ? String(rule.actions.tool.args.app).trim()
+      : "")
+    || "抖音";
+  switch (rule.matchType) {
+    case "应用用太久": return { type: "应用用太久", payload: `${app} 今天已累计使用 70 分钟` };
+    case "长时间使用": return { type: "长时间使用", payload: `${app} 已连续使用 25 分钟` };
+    case "电量偏低": return { type: "电量偏低", payload: "18%" };
+    case "电量变化": return { type: "电量变化", payload: "62%" };
+    case "充电开始": return { type: "充电开始", payload: "手机开始充电" };
+    case "充电结束": return { type: "充电结束", payload: "手机停止充电" };
+    case "连接到 WiFi": return { type: "连接到 WiFi", payload: "" };
+    case "网络切换到移动网络": return { type: "网络切换到移动网络", payload: "计费网络" };
+    case "网络断开": return { type: "网络断开", payload: "当前没有可用网络" };
+    case "回到手机": return { type: "回到手机", payload: "离开了 36 分钟" };
+    case "深夜还醒着": return { type: "深夜还醒着", payload: "现在是 01:30" };
+    case "今天第一次打开": return { type: "今天第一次打开", payload: "今天第一次打开小手机（16 点）" };
+    case "很久没聊天": return { type: "很久没聊天", payload: "已经 3 天没聊天了" };
+    case "久坐不动": return { type: "久坐不动", payload: "已经 90 分钟没怎么动了" };
+    case "睡醒了": return { type: "睡醒了", payload: "刚睡醒" };
+    case "到达新位置": return { type: "到达新位置", payload: "到达 公司" };
+    default: return { type: rule.matchType.trim() || rule.name.trim() || "试跑数据", payload: "这是一条试跑数据" };
+  }
 }
 
 function fmtTime(iso: string): string {
@@ -417,6 +424,48 @@ const RULE_SCENE_TEMPLATES: RuleSceneTemplate[] = [
       cooldownMinutes: 60,
     }),
   },
+  {
+    id: "scene_notification",
+    title: "收到通知时告诉我",
+    desc: "读取通知的标题和正文，在本机匹配；需要通知使用权。可在关键词里限定应用或联系人，默认不把通知原文上传云端。",
+    tag: "本机信号",
+    needsAndroid: true,
+    build: ({ characterId }) => ({
+      ...newRule(),
+      name: "收到通知时互动",
+      matchType: "收到通知",
+      actions: { chat: { characterId, role: "system", requestReply: true } },
+      cooldownMinutes: 0,
+    }),
+  },
+  {
+    id: "scene_unlock",
+    title: "解锁手机时理我一下",
+    desc: "手机解锁时触发，不需要无障碍服务；适合角色知道你已经拿起手机。",
+    tag: "本机信号",
+    needsAndroid: true,
+    build: ({ characterId }) => ({
+      ...newRule(),
+      name: "解锁手机时互动",
+      matchType: "解锁手机",
+      actions: { chat: { characterId, role: "system", requestReply: true } },
+      cooldownMinutes: 30,
+    }),
+  },
+  {
+    id: "scene_screen_off",
+    title: "熄屏时安静记一笔",
+    desc: "手机熄屏时触发，只写一条系统旁白，不主动要角色回复；适合作为生活记录。",
+    tag: "本机信号",
+    needsAndroid: true,
+    build: ({ characterId }) => ({
+      ...newRule(),
+      name: "熄屏记录",
+      matchType: "屏幕熄灭",
+      actions: { chat: { characterId, role: "system", requestReply: false } },
+      cooldownMinutes: 60,
+    }),
+  },
 
 
 
@@ -437,7 +486,7 @@ const RULE_SCENE_TEMPLATES: RuleSceneTemplate[] = [
   {
     id: "scene_app_lock_threshold",
     title: "角色小手段：某个应用用太久就锁上",
-    desc: "按当天累计使用时长触发。打开后把「关键词」填成要锁的应用名（如抖音），角色会用小手段锁住它；密码/好感度在专注 APP 的「角色小手段」里设置。",
+    desc: "按当天累计使用时长触发。「关键词」留空=任何应用用太久都锁；填应用名（如抖音）=只锁这个应用。阈值在「设置 → 感知 → 应用用太久」里调，锁定时长默认 30 分钟；密码/好感度在专注 APP 的「角色小手段」里设置。",
     tag: "本机信号",
     needsAndroid: true,
     build: ({ characterId }) => ({
@@ -447,8 +496,8 @@ const RULE_SCENE_TEMPLATES: RuleSceneTemplate[] = [
       payloadFilter: "",
       actions: {
         tool: {
-          name: "startAppLock",
-          args: { app: "{payload}", threshold: 60 },
+          name: "锁应用",
+          args: { app: "{payload}", durationMinutes: 30 },
           characterId,
         },
       },
@@ -670,58 +719,9 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
   // 安卓壳内把同一份规则同步给原生本机引擎。该链路只写本地 SharedPreferences，
   // 不上传事件；网页关闭后，已同步的系统电源规则仍可独立匹配。
   useEffect(() => {
-    if (typeof window === "undefined" || !isShellEnvironment()) return;
-    const shell = (window as Window & {
-      AndroidShell?: { configureNativeRealityBridge?: (json: string) => boolean };
-    }).AndroidShell;
-    if (!shell?.configureNativeRealityBridge) return;
-    const deviceActionConfig = loadDeviceActionConfig();
-    const chatSessions = loadChatSessions();
-    const chatContacts = loadChatContacts();
-    const nativeRules = rules
-      .filter(rule => !rule.schedule)
-      .map(rule => {
-        const chosenAction = rule.actions.deviceAction;
-        // Native rules that run with the WebView closed intentionally sync only torch:
-        // other actions often need foreground UI, permissions, or user confirmation.
-        const canSyncAction = !!chosenAction && chosenAction.action === "torch" && deviceActionConfig.enabled === true && deviceActionConfig.actions[chosenAction.action as keyof typeof deviceActionConfig.actions] === true;
-        return {
-          id: rule.id,
-          name: rule.name,
-          matchType: rule.matchType,
-          payloadFilter: rule.payloadFilter || "",
-          enabled: rule.enabled === true,
-          cooldownMinutes: rule.cooldownMinutes || 0,
-          process: {
-            mode: rule.process?.mode || "raw",
-            template: rule.process?.mode === "template" ? rule.process?.template || "" : "",
-          },
-          offlineReplies: (rule.offlineReplies === undefined ? defaultOfflineReplies(rule.matchType) : rule.offlineReplies).filter(line => line.trim()).slice(0, 80),
-          notificationEnabled: !!rule.actions.chat || !!rule.actions.notify,
-          characterId: rule.actions.chat?.characterId || "",
-          sessionId: (() => {
-            const characterId = rule.actions.chat?.characterId || "";
-            const contactIds = new Set(chatContacts.filter(contact => contact.characterId === characterId).map(contact => contact.id));
-            return chatSessions.find(session => session.characterId === characterId || session.contactId === characterId || contactIds.has(session.contactId))?.id || "";
-          })(),
-          characterName: loadCharacters().find(character => character.id === rule.actions.chat?.characterId)?.name || "",
-          ...(canSyncAction ? { deviceAction: { action: chosenAction!.action, args: chosenAction!.args ?? {} } } : {}),
-        };
-      });
-    const watchesAmbientLight = rules.some(rule => rule.enabled === true && !rule.schedule && rule.matchType === "环境光线" && rule.actions.deviceAction?.action === "torch" && String(rule.actions.deviceAction.args?.on).toLowerCase() === "true" && deviceActionConfig.enabled === true && deviceActionConfig.actions.torch === true);
-
-    try {
-      shell.configureNativeRealityBridge(JSON.stringify({
-        enabled: settings.enabled !== false,
-        deviceActionsEnabled: deviceActionConfig.enabled === true,
-        allowedDeviceActions: TOGGLEABLE_ACTIONS.filter(action => deviceActionConfig.actions[action] === true),
-        watchAmbientLight: watchesAmbientLight,
-        rules: nativeRules,
-      }));
-    } catch {
-      // 原生桥暂不可用时保留网页规则，不让设置页崩溃。
-    }
+    syncNativeRealityBridgeRules(rules);
   }, [settings.enabled, rules, deviceActionConfigRevision]);
+
 
   const [nativeLog, setNativeLog] = useState<Array<{ eventId?: string; type?: string; payload?: string; rule?: string; result?: string; at?: number }>>([]);
   const [nativeLogAvailable, setNativeLogAvailable] = useState(false);
@@ -768,6 +768,11 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
 
   // 换一个动作/重新打开向导时清掉上次的测试结果
   useEffect(() => { setTestResult(null); }, [editingShortcut?.id]);
+  // Pre-fill a matching sample so 试跑 is one tap instead of a form to fill.
+  useEffect(() => {
+    if (!editing) return;
+    setRuleTest(bridgeRuleTestSample(editing));
+  }, [editing?.id, editing?.matchType, editing?.payloadFilter, editing?.actions.tool?.args?.app]);
   const [shortcutEmailStatus, setShortcutEmailStatus] = useState<ShortcutEmailStatus | null>(null);
   const [shortcutEmailInput, setShortcutEmailInput] = useState("");
   const [shortcutEmailCode, setShortcutEmailCode] = useState("");
@@ -846,7 +851,34 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
   const [dataSnapshotBusy, setDataSnapshotBusy] = useState(false);
   const characters = useMemo(() => loadCharacters().map(c => ({ id: c.id, name: c.name })), []);
   /* 「调用一个工具」可选的清单：内置能力 / REST / 组合 / MCP / 自定义 APP 一把抓。 */
-  const availableTools = useMemo(() => getEnabledTools("chat"), []);
+  const availableTools = useMemo(() => {
+    const tools = getEnabledTools("chat");
+    const expanded: typeof tools = [];
+    for (const tool of tools) {
+      // Internal capabilities are package loaders; the rule's tool action needs
+      // the leaf subtool name (e.g. 锁应用), not the package name. Otherwise the
+      // select falls back to its first option (查看网页) and saving would quietly
+      // replace a correct lock rule with the wrong tool.
+      if (tool.source === "internal") {
+        const capability = getInternalCapability(tool.sourceId);
+        const subtools = capability ? getInternalCapabilitySubToolDefinitions(capability) : [];
+        if (subtools.length > 0) {
+          for (const subtool of subtools) {
+            expanded.push({
+              ...tool,
+              name: subtool.name,
+              description: subtool.description,
+              parameterSchema: subtool.parameterSchema,
+              usageGuide: subtool.usageGuide,
+            });
+          }
+          continue;
+        }
+      }
+      expanded.push(tool);
+    }
+    return expanded;
+  }, []);
   const charName = useCallback((id?: string) => characters.find(c => c.id === id)?.name ?? "角色", [characters]);
   const { config, ready } = bridgeConnection();
 
@@ -1356,13 +1388,15 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
    * 而不是保存完回 iPhone 那边碰运气。动作是真的会执行的（该写聊天就写、
    * 该弹通知就弹），这一点在界面上必须先说清楚，不能让人以为只是预演。
    */
-  const runRuleTest = useCallback(async () => {
+  const runRuleTest = useCallback(async (sample?: { type: string; payload: string }) => {
     if (!editing || ruleTestBusy) return;
+    const test = sample ?? ruleTest;
+    const fallback = bridgeRuleTestSample(editing);
     setRuleTestBusy(true);
     try {
       const result = await testRunRule(editing, {
-        type: ruleTest.type.trim() || editing.matchType.trim() || editing.name.trim() || "试跑数据",
-        payload: ruleTest.payload.trim() || "这是一条试跑数据",
+        type: test.type.trim() || fallback.type,
+        payload: test.payload.trim() || fallback.payload,
       });
       if (result.error) {
         setRuleTestResult({ ok: false, text: `试跑时出错：${result.error}` });
@@ -1378,14 +1412,17 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
       const lines: string[] = ["✓ 匹配通过（真收到这样的信号，这条规则会触发）"];
       lines.push(...result.notes);
       // 把加工结果也回显出来：用户最关心的就是「AI 先处理」那一步到底处理成了什么
-      if (result.processed && result.processed !== ruleTest.payload.trim()) {
+      if (result.processed && result.processed !== test.payload.trim()) {
         lines.push(`加工后：${result.processed}`);
       }
       const acted = result.actions.length > 0
         ? result.actions.join("、")
         : "这条规则没有配置任何动作，收到信号也只会存档";
       lines.push(`实际执行：${acted}`);
-      setRuleTestResult({ ok: true, text: lines.join("\n") });
+      // 匹配通过不等于动作成功；试跑会真实执行动作，必须把原生执行失败显示为失败状态。
+      const actionFailed = result.actions.some(action => /失败|未能送达/.test(action));
+      if (actionFailed) lines.push("✕ 信号匹配成功，但动作执行失败；请查看上面的具体原因。");
+      setRuleTestResult({ ok: !actionFailed, text: lines.join("\n") });
     } catch (err) {
       setRuleTestResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1395,13 +1432,14 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
 
   const runPreview = useCallback(async () => {
     if (!editing || previewBusy) return;
+    const sample = bridgeRuleTestSample(editing);
     setPreviewBusy(true);
     setPreviewResult("");
     try {
       const text = await previewBridgeRuleText(editing, {
         id: "preview-" + Date.now().toString(36),
-        type: ruleTest.type.trim() || editing.matchType.trim() || editing.name.trim() || "试跑数据",
-        payload: ruleTest.payload.trim() || "抖音 今天已累计使用 90 分钟",
+        type: ruleTest.type.trim() || sample.type,
+        payload: ruleTest.payload.trim() || sample.payload,
         createdAt: new Date().toISOString(),
       });
       setPreviewResult(text);
@@ -1574,15 +1612,18 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
     return { today: today.length, total: feed.length, days, topTypes, failed, last24h, peak, commands, commandsFailed };
   }, [feed, recentCommands]);
 
-  /* 收到过的信号名去重，供向导第②步点选 */
+  /* 收到过的信号名去重 + 本机支持的完整信号列表，供规则编辑器点选 */
   const feedSignals = useMemo(() => {
-    const seen: string[] = [];
+    const seen = new Set<string>();
+    const out: string[] = [];
     for (const entry of feed) {
       const t = (entry.type || "").trim();
-      if (t && !seen.includes(t)) seen.push(t);
-      if (seen.length >= 8) break;
+      if (t && !seen.has(t)) { seen.add(t); out.push(t); }
     }
-    return seen;
+    for (const signal of REALITY_BRIDGE_SIGNALS) {
+      if (signal && !seen.has(signal)) { seen.add(signal); out.push(signal); }
+    }
+    return out;
   }, [feed]);
 
   const copy = useCallback((text: string, label: string) => {
@@ -1879,7 +1920,7 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
                         <span className="rb-time">{fmtTime(entry.receivedAt)}</span>
                       </div>
                       <p className="rb-payload">{(entry.processed || entry.payload).slice(0, 120)}</p>
-                      <p className="rb-meta">{entry.actions.join("、")}{entry.error ? ` · 出了点问题：${entry.error}` : ""}</p>
+                      <p className="rb-meta">{entry.rules?.length ? `规则：${entry.rules.join("、")} · ` : ""}{(entry.actions ?? []).join("、")}{entry.error ? ` · 出了点问题：${entry.error}` : ""}</p>
                     </div>
                   ))}
                 </>
@@ -2547,7 +2588,7 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
             {flatRuleEditor ? <p className="rb-wiz-tip">什么时候触发</p> : null}
             {feedSignals.length > 0 ? (
               <>
-                <p className="rb-wiz-tip">从最近收到过的信号里点选，保证和快捷指令那头一致：</p>
+                <p className="rb-wiz-tip">从最近收到过或本机支持的信号里点选：</p>
                 <div className="rb-signal-chips">
                   {feedSignals.map(signal => (
                     <button
@@ -3005,7 +3046,7 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
                   })} />
                 调用一个工具
               </label>
-              <p className="rb-help">这里执行已在工具箱启用的内置能力、REST/组合工具、MCP 或自定义 APP 工具。规则在小手机运行时调用工具执行器；界面完全关闭后，目前不会在原生后台任意执行工具，只有单独支持的手电筒规则例外。</p>
+              <p className="rb-help">这里执行已在工具箱启用的内置能力、REST/组合工具、MCP 或自定义 APP 工具。规则在小手机运行时调用工具执行器；界面完全关闭后，目前不会在原生后台任意执行工具，角色应用限制与部分设备动作有专门的原生执行通道。</p>
               {editing.actions.tool ? (
                 <div className="rb-action-body">
                   {availableTools.length === 0 ? (
@@ -3017,8 +3058,11 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
                           ...editing,
                           actions: { ...editing.actions, tool: { ...editing.actions.tool!, name: event.target.value, args: {} } },
                         })}>
-                        {availableTools.map(item => (
-                          <option key={`${item.source}:${item.sourceId}`} value={item.name}>{item.name}</option>
+                        {editing.actions.tool && !availableTools.some(item => item.name === editing.actions.tool!.name) ? (
+                          <option value={editing.actions.tool.name}>{editing.actions.tool.name}</option>
+                        ) : null}
+                        {availableTools.map((item, index) => (
+                          <option key={`${item.source}:${item.sourceId}:${item.name}:${index}`} value={item.name}>{item.name}</option>
                         ))}
                       </select>
                       {/* 这个工具能传什么参数：直接从它的 parameterSchema 生成提示与一键填入。
@@ -3121,7 +3165,7 @@ export function RealityBridgeApp({ onClose, onNotice, onOpenSettings }: {
                 {/* 试跑：保存前先真的跑一遍，别让用户配完还得回 iPhone 碰运气。 */}
                 <div className="rb-fieldset" style={{ border: "none", padding: 0, margin: "4px 0 0" }}>
                   <p className="rb-wiz-tip">试跑一次（可选，但强烈建议）</p>
-                  <p className="rb-hint">填一条示例数据，<b>先检查匹配、再真的跑一遍动作</b>——这样既能看出「信号名/过滤词有没有填错」（填错的话真信号来了根本不会触发），也能看出「触发之后会发生什么」。<b>动作会真的执行</b>：该写进聊天就写、该弹通知就弹；但不会记进接收记录，也不占用触发间隔。试跑满意再保存。</p>
+                  <p className="rb-hint"><b>示例已经按这条规则自动填好，直接点下面的「试跑一次」就行</b>，不用自己输入。它会先检查匹配、再真的跑一遍动作——既能看出「信号名/过滤词有没有填错」，也能看出「触发之后会发生什么」。<b>动作会真的执行</b>：该写进聊天就写、该弹通知就弹、该锁应用就锁；但不会记进接收记录，也不占用触发间隔。</p>
                   <label>示例信号名
                     <input value={ruleTest.type} maxLength={60}
                       placeholder={editing.schedule ? "定时规则用不到信号名，可留空" : editing.matchType.trim() || "默认用你上面填的信号名"}

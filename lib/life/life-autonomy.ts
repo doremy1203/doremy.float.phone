@@ -1,10 +1,10 @@
 import type { LifeSceneState, LifeSceneMessage } from "./life-types";
 
 export const LIFE_AUTONOMY_TICK_MS = 30_000;
-export const LIFE_AUTONOMY_MIN_GAP_MS = 4 * 60_000;
-export const LIFE_AUTONOMY_MAX_GAP_MS = 9 * 60_000;
-export const LIFE_AUTONOMY_SCENE_COOLDOWN_MS = 2 * 60_000;
-export const LIFE_AUTONOMY_DAILY_LIMIT = 12;
+export const LIFE_AUTONOMY_MIN_GAP_MS = 60_000;
+export const LIFE_AUTONOMY_MAX_GAP_MS = 3 * 60_000;
+export const LIFE_AUTONOMY_SCENE_COOLDOWN_MS = 60_000;
+export const LIFE_AUTONOMY_DAILY_LIMIT = 30;
 
 export type LifeAutonomyDecision = {
   eligible: boolean;
@@ -53,7 +53,7 @@ export function evaluateLifeAutonomyWindow(input: {
   // the latest character message; otherwise a character can keep resetting
   // its own inactivity timer and never follow the user's configured threshold.
   const lastPlayerMessage = [...sceneMessages].reverse().find(m => m.role === "player");
-  const silenceMinutes = Math.max(0, Math.min(24 * 60, input.silenceMinutes ?? 5));
+  const silenceMinutes = Math.max(0, Math.min(24 * 60, input.silenceMinutes ?? 1));
   const lastPlayerContactAt = lastPlayerMessage
     ? new Date(lastPlayerMessage.createdAt).getTime()
     : new Date(scene.startedAt).getTime();
@@ -61,7 +61,7 @@ export function evaluateLifeAutonomyWindow(input: {
     return { eligible: false, reason: "player-still-active", characterIds };
   }
 
-  const minimumGap = Math.max(2, input.intervalMinutes ?? 5) * 60_000;
+  const minimumGap = Math.max(1, input.intervalMinutes ?? 1) * 60_000;
   if (input.lastAttemptAt && now - input.lastAttemptAt < minimumGap) {
     return { eligible: false, reason: "cooldown", characterIds };
   }

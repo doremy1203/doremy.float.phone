@@ -68,7 +68,7 @@ adb logcat -d -v threadtime > float-phone-crash-log.txt
 
 反馈报告应包含 APK/versionCode、设备与 Android/WebView 版本、网页部署版本、功能开关、复现步骤、相关时间戳和脱敏日志。不要在公开报告中附带 Cookie、API Key、Authorization 头、聊天全文或原始截图。
 
-相关功能的当前实现与待验收边界见 [从诊断开始的开发差异台账](../docs/从诊断开始的开发差异台账.md) 和 [开发进度与验证清单](../docs/开发进度与验证清单.md)。
+相关功能的当前实现与待验收边界见 [从诊断开始的开发差异台账](../docs/从诊断开始的开发差异台账.md) 和当前源码。
 
 
 ## 后台运行增强验收

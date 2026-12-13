@@ -46,7 +46,7 @@ assert.equal(evaluateLifeAutonomyWindow({ ...base, lastAttemptAt: now - 60_000 }
 const recentMessage = { sceneId: scene.id, role: "player", createdAt: new Date(now - 30_000).toISOString() };
 assert.equal(evaluateLifeAutonomyWindow({ ...base, messages: [recentMessage] }).reason, "recent-scene-message");
 
-const dailyMessages = Array.from({ length: 12 }, (_, index) => ({
+const dailyMessages = Array.from({ length: 30 }, (_, index) => ({
   sceneId: scene.id,
   role: "character",
   createdAt: new Date(now - (index + 1) * 10 * 60_000).toISOString(),

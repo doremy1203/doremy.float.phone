@@ -446,6 +446,15 @@ export function BindingManager() {
                 iconDataUrl: null as string | null,
                 color: APP_OVERRIDE_COLORS[appId],
             })),
+        // 生活系统用自己的 appId=life 解析模型/预设绑定；它不是桌面内容应用，
+        // 但必须在全局 APP 绑定里能单独配置，否则只能回落到聊天绑定。
+        {
+            id: "life",
+            label: "生活",
+            iconId: "life" as IconId,
+            iconDataUrl: null as string | null,
+            color: "#b88768",
+        },
         ...customApps.map(app => ({
             id: toCustomAppIconId(app.id) as string,
             label: app.name,

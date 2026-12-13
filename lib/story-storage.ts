@@ -1,6 +1,7 @@
 import Dexie from "dexie";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { resolveNewStorySettings } from "./story-settings-templates";
 
 export type StoryUiPrefs = {
   hideBubble?: boolean;
@@ -799,7 +800,8 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
     foldTags: base?.foldTags ?? "think,thinking,story_status,story_theater",
     contextExcludedTags: base?.contextExcludedTags ?? "think,thinking,story_theater",
     customCSS: base?.customCSS,
-    settings: base?.settings ? { ...base.settings } : undefined,
+    // 新角色的第一段剧情套用「生成设置模板」；分线等可继承的场景照旧沿用主线设置。
+    settings: resolveNewStorySettings(base?.settings),
     uiPrefs: base?.uiPrefs ? { ...base.uiPrefs } : {},
   };
   _sessionsCache.unshift(session);

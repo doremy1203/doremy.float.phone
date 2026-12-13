@@ -115,6 +115,27 @@ function tryMergeJsonArrayByKey(existingRaw: string, incomingRaw: string): strin
   return changed ? JSON.stringify(merged) : null;
 }
 
+// Single-key JSON state (wallet/life/cloud config) used to be skipped entirely in
+// merge mode because only arrays were merged. Merge plain objects with the
+// incoming backup winning, so restoring a backup actually brings those modules
+// back while still preserving fields the backup predates.
+function tryMergeJsonObject(existingRaw: string, incomingRaw: string): string | null {
+  let existing: unknown;
+  let incoming: unknown;
+  try {
+    existing = JSON.parse(existingRaw);
+    incoming = JSON.parse(incomingRaw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(existing) || !isRecord(incoming)) return null;
+  if (isEffectivelyEmptyJson(incoming)) return null;
+  const merged = { ...existing, ...incoming };
+  const before = JSON.stringify(existing);
+  const after = JSON.stringify(merged);
+  return before === after ? null : after;
+}
+
 function isEffectivelyEmptyJson(value: unknown): boolean {
   if (value === null || value === undefined) return true;
   if (typeof value === "string") return value.trim() === "";
@@ -640,6 +661,7 @@ export async function importSource(
           continue;
         }
         const merged = tryMergeJsonArrayByKey(existing, incoming)
+          ?? tryMergeJsonObject(existing, incoming)
           ?? tryReplaceEmptyJsonValue(existing, incoming);
         if (!merged) {
           result.skipped += 1;

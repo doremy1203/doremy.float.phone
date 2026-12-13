@@ -90,12 +90,18 @@ alter table public.push_jobs add constraint push_jobs_kind_check
 create unique index if not exists push_jobs_trigger_idx on public.push_jobs (user_id, trigger_key);
 create index if not exists push_jobs_due_idx on public.push_jobs (status, execute_at);
 -- Remove finite '+' children from the former 72-turn life-scene repeat chain.
--- The unsuffixed row remains the single durable task owned by life-scheduler.
+-- The finite '+' children are retired; the unsuffixed row is cancelled just below
+-- because the cloud life evaluator is paused.
 update public.push_jobs
    set status = 'cancelled', result_note = 'legacy finite life repeat chain retired', updated_at = now()
  where trigger_key like 'life-scene:%:schedule+%' and status in ('pending', 'running');
 delete from public.push_jobs
  where trigger_key like 'life-scene:%:schedule+%' and status in ('done', 'failed', 'cancelled');
+-- Proactive life-scene appointments are paused: cancel schedule, foreground and
+-- manual variants, including scenes no longer present on the client.
+update public.push_jobs
+   set status = 'cancelled', result_note = 'life proactive messages paused', updated_at = now()
+ where trigger_key like 'life-scene:%' and status in ('pending', 'running');
 
 create table if not exists public.push_outbox (
   id text primary key,
@@ -175,6 +181,29 @@ create table if not exists public.push_bridge_snapshots (
   updated_at timestamptz not null default now(),
   primary key (user_id, rule_id)
 );
+
+-- The cloud life evaluator is paused. Ignore stale clients that still upload the
+-- large seven-day life snapshot; local schedules remain intact. Remove this guard
+-- only when the cloud evaluator has passed end-to-end tests again.
+create or replace function public.ignore_paused_life_schedule_snapshot()
+returns trigger
+language plpgsql
+as $$
+begin
+  if new.rule_id = 'life-schedule' then
+    return null;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists push_bridge_snapshots_pause_life_schedule on public.push_bridge_snapshots;
+create trigger push_bridge_snapshots_pause_life_schedule
+before insert or update on public.push_bridge_snapshots
+for each row execute function public.ignore_paused_life_schedule_snapshot();
+-- Remove rows uploaded before the guard existed; otherwise the paused evaluator can
+-- still read a stale seven-day itinerary after the cron is recreated.
+delete from public.push_bridge_snapshots where rule_id = 'life-schedule';
 
 -- Durable cloud-computed state for the life engine. The encrypted life-schedule
 -- snapshot stores the complete rolling seven-day itinerary; this table stores only
@@ -507,31 +536,32 @@ select cron.schedule('ai-phone-personal-push-jobs-scan', '* * * * *', $CRON$
   ) j;
 $CRON$);
 
--- 每分钟重算云端生活状态。只更新运行态，并复用已有 life-scene 任务行；
--- 不创建无限重复预约，也不依赖 WebView/客户端定时器常驻。
+-- 生活系统主动消息调度已暂停：此前 life-scheduler 触发 WORKER_RESOURCE_LIMIT，
+-- 不能在重新部署个人云 schema 时又自动恢复每分钟无效调用。
+-- 7 日日程快照与本地生活系统保留；仅确保旧 cron 任务不再运行。
 select cron.unschedule(jobid)
   from cron.job
  where jobname = 'ai-phone-life-schedule-evaluate';
 
-select cron.schedule('ai-phone-life-schedule-evaluate', '* * * * *', $CRON$
-  select net.http_post(
-    url := 'https://__PROJECT_REF__.supabase.co/functions/v1/life-scheduler',
-    headers := jsonb_build_object('Content-Type', 'application/json'),
-    body := jsonb_build_object(
-      'token', (select cron_secret from public.push_server_config where id = 'main')
-    ),
-    timeout_milliseconds := 5000
-  );
-$CRON$);
-
--- pg_cron 运行日志清理：只保留最近 3 天，防止 cron.job_run_details 无限增长。
+-- 轻量清理策略：保留 1 天 cron 执行日志、7 天已完成任务/已消费回传、
+-- 14 天生活诊断事件和 30 天已解决诊断；pending/running 任务与未消费消息不动。
 select cron.unschedule(jobid)
   from cron.job
  where jobname = 'ai-phone-personal-push-cron-cleanup';
 
 select cron.schedule('ai-phone-personal-push-cron-cleanup', '0 3 * * *', $CRON$
-  delete from cron.job_run_details where end_time < now() - interval '3 days';
-  delete from public.life_schedule_diagnostic_events where created_at < now() - interval '30 days';
+  delete from cron.job_run_details where end_time < now() - interval '1 day';
+  delete from public.push_jobs
+   where status in ('done', 'failed', 'cancelled')
+     and updated_at < now() - interval '7 days';
+  delete from public.push_outbox
+   where consumed_at is not null
+     and consumed_at < now() - interval '7 days';
+  delete from public.life_schedule_diagnostic_events
+   where created_at < now() - interval '14 days';
+  delete from public.life_schedule_diagnostics
+   where resolved_at is not null
+     and resolved_at < now() - interval '30 days';
 $CRON$);
 
 -- Ask PostgREST to refresh its schema cache after the idempotent deployment/migration.

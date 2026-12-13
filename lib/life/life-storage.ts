@@ -30,6 +30,25 @@ function normalizeSettings(value: unknown): LifeEngineSettings {
   settings.bubblePadding = Number.isFinite(settings.bubblePadding) ? Math.max(0, Math.min(settings.bubblePadding, 24)) : DEFAULT_LIFE_ENGINE_SETTINGS.bubblePadding;
   settings.messageGapPx = Number.isFinite(settings.messageGapPx) ? Math.max(0, Math.min(settings.messageGapPx, 24)) : DEFAULT_LIFE_ENGINE_SETTINGS.messageGapPx;
   settings.narrationGapPx = Number.isFinite(settings.narrationGapPx) ? Math.max(0, Math.min(settings.narrationGapPx, 24)) : DEFAULT_LIFE_ENGINE_SETTINGS.narrationGapPx;
+  // Old defaults (5–15 min interval, 10 min silence) made foreground autonomy
+  // feel unresponsive. Migrate only the untouched legacy default combination.
+  if (settings.proactiveSceneIntervalMinutes === 5
+    && settings.proactiveSceneIntervalMaxMinutes === 15
+    && settings.proactiveSceneSilenceMinutes === 10) {
+    settings.proactiveSceneIntervalMinutes = 1;
+    settings.proactiveSceneIntervalMaxMinutes = 3;
+    settings.proactiveSceneSilenceMinutes = 1;
+  }
+  const intervalMin = Number(settings.proactiveSceneIntervalMinutes);
+  const intervalMax = Number(settings.proactiveSceneIntervalMaxMinutes);
+  const silenceMin = Number(settings.proactiveSceneSilenceMinutes);
+  settings.proactiveSceneIntervalMinutes = Number.isFinite(intervalMin)
+    ? Math.max(1, Math.min(intervalMin, 60)) : 1;
+  settings.proactiveSceneIntervalMaxMinutes = Number.isFinite(intervalMax)
+    ? Math.max(settings.proactiveSceneIntervalMinutes, Math.min(intervalMax, 60))
+    : Math.max(3, settings.proactiveSceneIntervalMinutes);
+  settings.proactiveSceneSilenceMinutes = Number.isFinite(silenceMin)
+    ? Math.max(1, Math.min(silenceMin, 120)) : 1;
   if (!/^#[0-9a-f]{6}$/i.test(settings.accentColor)) settings.accentColor = DEFAULT_LIFE_ENGINE_SETTINGS.accentColor;
   settings.accentColorMode = settings.accentColorMode === "custom" ? "custom" : "theme";
   return settings;

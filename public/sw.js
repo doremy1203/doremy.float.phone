@@ -1,5 +1,5 @@
-// v21：清缓存（账本卡片角色选择宽度、小金库存入表单重排）。
-const CACHE_VERSION = "ai-phone-pwa-v21";
+// v24：清缓存（状态栏心情值字段、桌宠互动留痕与系统条目折叠、角色桌宠工具、删摸头/谴责）。
+const CACHE_VERSION = "ai-phone-pwa-v27";
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 

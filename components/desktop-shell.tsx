@@ -47,6 +47,7 @@ import ReadingApp from "@/components/reading/reading-app";
 import MapApp from "@/components/map/map-app";
 import { DwellingApp } from "@/components/dwelling/dwelling-app";
 import { MascotFloat } from "@/components/mascot/mascot-float";
+import { DualPetFloat } from "@/components/dual-pet/dual-pet-float";
 import { PerceptionBootstrap } from "@/components/perception/perception-bootstrap";
 import { MascotPreviewHost } from "@/components/mascot/mascot-preview-host";
 import { useMusicControlsOptional } from "@/lib/music-context";
@@ -92,6 +93,7 @@ import {
   CUSTOM_APP_PLACE_DESKTOP_EVENT,
   loadCustomAppIconStyles,
   loadInstalledCustomApps,
+  uninstallCustomAppAsync,
   type CustomAppIconStyle,
 } from "@/lib/custom-app-storage";
 import {
@@ -571,6 +573,32 @@ function migrateMemoArchiveIcon(layout: DesktopLayout, widgets: WidgetInstance[]
   const used = new Set((next.page4 ?? []).map(icon => `${icon.row},${icon.col}`));
   const free = findNearestFreeCell(4, 1, occupied, used);
   if (free) { next.page4.push({ id: "memo", ...free }); kvSet(MEMO_ICON_MIGRATION_KEY, "1"); }
+  return next;
+}
+
+const QUESTIONNAIRE_ICON_MIGRATION_KEY = "ai_phone_questionnaire_private_app_v1";
+/** 问卷迁出桌面内置应用后，清理旧桌面入口；不再自动补回。 */
+function migrateQuestionnaireIcon(layout: DesktopLayout, widgets: WidgetInstance[], dock: DesktopIconId[], folders: DesktopFolderMap): DesktopLayout {
+  if (kvGet(QUESTIONNAIRE_ICON_MIGRATION_KEY) === "1") return layout;
+  const next = cloneDesktopLayout(layout, widgets);
+  for (const pageKey of getDesktopPageKeysForState(next, widgets)) {
+    next[pageKey] = (next[pageKey] ?? []).filter(icon => String(icon.id) !== "questionnaire");
+  }
+  const cleanDock = dock.filter(icon => String(icon) !== "questionnaire");
+  if (cleanDock.length !== dock.length) {
+    dock.splice(0, dock.length, ...cleanDock);
+    writeDockLayout(dock);
+  }
+  let foldersChanged = false;
+  for (const folder of Object.values(folders)) {
+    const cleanIcons = folder.icons.filter(icon => String(icon) !== "questionnaire");
+    if (cleanIcons.length !== folder.icons.length) {
+      folder.icons = cleanIcons;
+      foldersChanged = true;
+    }
+  }
+  if (foldersChanged) writeDesktopFolders(folders);
+  kvSet(QUESTIONNAIRE_ICON_MIGRATION_KEY, "1");
   return next;
 }
 
@@ -1797,11 +1825,12 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
           const withHeartcraft = migrateHeartcraftIcon(migratedLayout, hydratedWidgets, hydratedDock, sane.folders);
           const withFocus = migrateFocusCompanionIcon(withHeartcraft, hydratedWidgets, hydratedDock, sane.folders);
           const withMemo = migrateMemoArchiveIcon(withFocus, hydratedWidgets, hydratedDock, sane.folders);
+          const withQuestionnaire = migrateQuestionnaireIcon(withMemo, hydratedWidgets, hydratedDock, sane.folders);
           setFolders(sane.folders);
-          setLayout(withMemo);
+          setLayout(withQuestionnaire);
           if (sane.changed) writeDesktopFolders(sane.folders);
-          if (sane.changed || withFocus !== withHeartcraft || withMemo !== withFocus || kvGet(NEW_LIFESTYLE_APPS_PAGE_MIGRATION_KEY) === "1") {
-            kvSet(ICON_LAYOUT_STORAGE_KEY, JSON.stringify(withMemo));
+          if (sane.changed || withFocus !== withHeartcraft || withMemo !== withFocus || withQuestionnaire !== withMemo || kvGet(NEW_LIFESTYLE_APPS_PAGE_MIGRATION_KEY) === "1") {
+            kvSet(ICON_LAYOUT_STORAGE_KEY, JSON.stringify(withQuestionnaire));
           }
           setDesktopReady(true);
           return;
@@ -1858,6 +1887,23 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     };
     window.addEventListener(CUSTOM_APPS_UPDATED_EVENT, refreshCustomApps);
     return () => window.removeEventListener(CUSTOM_APPS_UPDATED_EVENT, refreshCustomApps);
+  }, []);
+
+  // 私人问卷已移出项目；把旧版本装在手机上的那份自定义 APP 也卸掉，
+  // 桌面上的入口随之消失。
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateKvDb().then(async () => {
+      try {
+        if (loadInstalledCustomApps().some(app => app.id === "private-questionnaire")) {
+          await uninstallCustomAppAsync("private-questionnaire");
+        }
+      } catch (error) {
+        console.warn("[PrivateQuestionnaire] cleanup failed", error);
+      }
+      void cancelled;
+    });
+    return () => { cancelled = true; };
   }, []);
 
   // 其他模块（如工坊 agent 装应用）请求把已安装应用的图标摆上桌面
@@ -2958,6 +3004,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
         characterId?: string;
         handled?: boolean;
         replayed?: boolean;
+        ephemeralSystemNote?: string;
+        skipFollowUp?: boolean;
+        allowSleeping?: boolean;
       }>).detail;
       if (!detail || detail.replayed) return;
 
@@ -2970,7 +3019,12 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       window.setTimeout(() => {
         if (detail.handled) return;
         detail.handled = true;
-        void requestBackgroundChatReply(sessionId);
+        void requestBackgroundChatReply(sessionId, {
+          channel: "chat",
+          ephemeralSystemNote: detail.ephemeralSystemNote,
+          skipFollowUp: detail.skipFollowUp === true,
+          allowSleeping: detail.allowSleeping === true,
+        });
       }, 0);
     };
 
@@ -4605,6 +4659,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
   }, []);
 
   function renderAppBody() {
+    const activeCustomAppId = activeApp ? customAppIdFromIconId(activeApp) : null;
+    void activeCustomAppId;
     if (!activeApp || !activeIcon) {
       return null;
     }
@@ -4943,7 +4999,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                 "--desktop-shadow-strength": draftTheme.cssOverrides["--desktop-global-shadow"] ?? (draftTheme.enableGlobalShadows ? "0.5" : "0")
               } as React.CSSProperties}
             >
-              <div className="phone-wallpaper" style={wallpaperStyle} />
+              <div className="phone-wallpaper-clip" aria-hidden>
+                <div className="phone-wallpaper" style={wallpaperStyle} />
+              </div>
 
               <header className="phone-status-bar">
                 <StatusClock />
@@ -5627,6 +5685,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
               <DebugPromptPanel />
               <QuickActionFloat />
               <MascotFloat />
+              <DualPetFloat />
               {/* 预览弹窗宿主：独立于桌宠的展开/收起状态，否则桌宠收成小球时弹不出来 */}
               <MascotPreviewHost />
 
@@ -5748,7 +5807,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                 const folder = folders[openFolderId];
                 const memberPages: DesktopIconId[][] = [];
                 for (let i = 0; i < folder.icons.length; i += 4) {
-                  memberPages.push(folder.icons.slice(i, i + 4));
+                  memberPages.push(folder.icons.slice(i, i + 9));
                 }
                 if (memberPages.length === 0) memberPages.push([]);
                 const boundedFolderPage = Math.min(folderPageIndex, memberPages.length - 1);

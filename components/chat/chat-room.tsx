@@ -7,7 +7,7 @@ import { syncLifeScheduleSnapshot } from "@/lib/life/life-schedule-cloud";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { storeMediaBase64 } from "@/lib/media-cache-storage";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatUserAvatar, resolveSessionCharacterId } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatSessions, saveChatSessions, CHAT_MESSAGE_PUSHED_EVENT, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatUserAvatar, resolveSessionCharacterId } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
@@ -22,6 +22,7 @@ import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
+import { characterEarn, characterSpend } from "@/lib/economy/character-ledger";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
 import { getStatusRegionConfig, isCustomStatusRegionActive, STATUS_REGION_UPDATED_EVENT } from "@/lib/chat-status-region";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
@@ -121,6 +122,9 @@ function canCarryFoldedPanel(part: { content?: string; mediaType?: ChatMessage["
     if (part.mediaType === "poke" || part.mediaType === "group_admin_notice") return false;
     return !CALL_SYS_RE.test(part.content || "");
 }
+/** 连续这么多条系统条目就折叠成一条，聊天流不至于被留痕刷屏。 */
+const SYSTEM_NOTE_FOLD_MIN = 3;
+
 function uiRole(msg: ChatMessage): string {
     if (msg.role === "system" || ACTION_MEDIA_TYPES.has(msg.mediaType || "")) return "system";
     if (isCallSysMsg(msg)) return "system";
@@ -202,6 +206,7 @@ const CHAT_VISUAL_MEDIA_TYPES = new Set([
     "sticker",
     "dice",
     "red_packet",
+    "family_card",
     "transfer",
     "payment_request",
     "gift",
@@ -250,6 +255,7 @@ const CHAT_MEDIA_BUBBLE_TYPES = new Set([
     "sticker",
     "dice",
     "red_packet",
+    "family_card",
     "transfer",
     "payment_request",
     "gift",
@@ -742,13 +748,22 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     const [inputText, setInputText] = useState("");
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const [plusMenuOrder, setPlusMenuOrder] = useState<string[]>([]);
+    const [pinnedToolLabels, setPinnedToolLabels] = useState<string[]>(["线下模式", "表情", "贴图"]);
+    const [showToolbarSettings, setShowToolbarSettings] = useState(false);
     useEffect(() => {
         try {
             const saved = window.localStorage.getItem("chat-plus-menu-order-v1");
             const parsed = saved ? JSON.parse(saved) : [];
             if (Array.isArray(parsed)) setPlusMenuOrder(parsed.filter((value): value is string => typeof value === "string"));
+            const pinned = window.localStorage.getItem("chat-toolbars-pinned-v1");
+            const parsedPinned = pinned ? JSON.parse(pinned) : null;
+            if (Array.isArray(parsedPinned)) setPinnedToolLabels(parsedPinned.filter((value): value is string => typeof value === "string"));
         } catch { /* storage may be unavailable */ }
     }, []);
+    const savePinnedToolLabels = (labels: string[]) => {
+        setPinnedToolLabels(labels);
+        try { window.localStorage.setItem("chat-toolbars-pinned-v1", JSON.stringify(labels)); } catch { /* storage may be unavailable */ }
+    };
     const [draggingPlusItem, setDraggingPlusItem] = useState<string | null>(null);
     const [dropTargetPlusItem, setDropTargetPlusItem] = useState<string | null>(null);
     const plusMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -818,6 +833,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="7" y1="8" x2="17" y2="8" /><line x1="7" y1="12" x2="14" y2="12" /><line x1="7" y1="16" x2="11" y2="16" /></svg>, label: "文字图片", onClick: () => onOpenRichModal("text_photo") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /></svg>, label: "文件", onClick: () => onOpenRichModal("file") },
         { icon: <AlertCircle size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "系统指令", onClick: () => onOpenRichModal("system_instruction") },
+        { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /></svg>, label: "语音条", onClick: () => onOpenRichModal("voice_msg") },
         { icon: <Clapperboard size={22} strokeWidth={1.5} color={theaterMode ? "var(--c-icon-active)" : "var(--c-text)"} />, label: "番外指令模式", active: theaterMode, onClick: onToggleTheaterMode },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>, label: "视频通话", onClick: onStartVideoCall },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /></svg>, label: "语音通话", onClick: onStartVoiceCall },
@@ -825,6 +841,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><text x="12" y="16" textAnchor="middle" fontSize="12" fill="var(--c-text)" stroke="none">¥</text></svg>, label: "转账", onClick: () => onOpenRichModal(isGroup ? "transfer_target" : "transfer") },
         { icon: <Gift size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "礼物", onClick: () => onOpenRichModal("gift") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" /><circle cx="12" cy="10" r="3" /></svg>, label: "位置", onClick: () => onOpenRichModal("location") },
+        { icon: <MoreHorizontal size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "管理工具栏", onClick: () => { onTogglePlusMenu(); setShowToolbarSettings(true); } },
         ...customPlusActions.map(action => ({
             icon: action.appIconDataUrl
                 ? <span className="chat-plus-custom-app-icon" style={{ backgroundImage: `url(${action.appIconDataUrl})` }} aria-hidden="true" />
@@ -833,14 +850,28 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             onClick: () => onOpenCustomPlusAction(action),
         })),
     ];
-    const orderedPlusMenuItems = [...plusMenuItems].sort((a, b) => {
-        const ai = plusMenuOrder.indexOf(a.label);
-        const bi = plusMenuOrder.indexOf(b.label);
-        if (ai < 0 && bi < 0) return 0;
-        if (ai < 0) return 1;
-        if (bi < 0) return -1;
-        return ai - bi;
-    });
+    const orderedPlusMenuItems = [...plusMenuItems]
+        .filter(item => !pinnedToolLabels.includes(item.label))
+        .sort((a, b) => {
+            const ai = plusMenuOrder.indexOf(a.label);
+            const bi = plusMenuOrder.indexOf(b.label);
+            if (ai < 0 && bi < 0) return 0;
+            if (ai < 0) return 1;
+            if (bi < 0) return -1;
+            return ai - bi;
+        });
+    const toolbarActions = [
+        { label: "线下模式", icon: <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 0 1 18 0Z" /><circle cx="12" cy="10" r="3" /></svg>, onClick: onToggleOfflineMode },
+        { label: "表情", icon: <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><path d="M8 14s1.5 2 4 2 4-2 4-2" /><line x1="9" y1="9" x2="9.01" y2="9" /><line x1="15" y1="9" x2="15.01" y2="9" /></svg>, onClick: onToggleEmojiPanel },
+        { label: "贴图", icon: <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" /><polyline points="14 3 14 8 21 8" /><path d="M8 13h0" /><path d="M16 13h0" /><path d="M10 17c.5.3 1.2.5 2 .5s1.5-.2 2-.5" /></svg>, onClick: onToggleStickerPanel },
+        ...plusMenuItems.filter(item => item.label !== "管理工具栏"),
+    ];
+    const pinnedToolbarActions = pinnedToolLabels.map(label => toolbarActions.find(item => item.label === label)).filter((item): item is (typeof toolbarActions)[number] => !!item);
+    const togglePinnedTool = (label: string) => {
+        savePinnedToolLabels(pinnedToolLabels.includes(label)
+            ? pinnedToolLabels.filter(item => item !== label)
+            : [...pinnedToolLabels, label]);
+    };
     const reorderPlusMenuItem = (sourceLabel: string, targetLabel: string) => {
         if (!sourceLabel || !targetLabel || sourceLabel === targetLabel) return;
         const labels = orderedPlusMenuItems.map(item => item.label);
@@ -982,37 +1013,11 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             />
 
             <div className="chat-input-actions">
-                <button
-                    onClick={onToggleOfflineMode}
-                    className="ui-bare-btn text-[var(--c-text)] chat-offline-toggle"
-                    aria-label="线下模式"
-                    title="线下模式"
-                >
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 0 1 18 0Z" />
-                        <circle cx="12" cy="10" r="3" />
-                    </svg>
-                </button>
-                <button
-                    onClick={() => onOpenRichModal("voice_msg")}
-                    disabled={inputLocked}
-                    className="ui-bare-btn text-[var(--c-text)]"
-                    style={inputLocked ? { opacity: 0.35 } : undefined}
-                    aria-label="语音条"
-                    title="语音条"
-                >
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                        <line x1="12" y1="19" x2="12" y2="22" />
-                    </svg>
-                </button>
-                <button onClick={onToggleEmojiPanel} disabled={inputLocked} className="ui-bare-btn text-[var(--c-text)]" style={inputLocked ? { opacity: 0.35 } : undefined}>
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><path d="M8 14s1.5 2 4 2 4-2 4-2" /><line x1="9" y1="9" x2="9.01" y2="9" /><line x1="15" y1="9" x2="15.01" y2="9" /></svg>
-                </button>
-                <button onClick={onToggleStickerPanel} disabled={inputLocked} className="ui-bare-btn text-[var(--c-text)]" style={inputLocked ? { opacity: 0.35 } : undefined}>
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" /><polyline points="14 3 14 8 21 8" /><path d="M8 13h0" /><path d="M16 13h0" /><path d="M10 17c.5.3 1.2.5 2 .5s1.5-.2 2-.5" /></svg>
-                </button>
+                {pinnedToolbarActions.map(item => (
+                    <button key={item.label} onClick={item.onClick} disabled={inputLocked && item.label !== "线下模式"} className={"ui-bare-btn text-[var(--c-text)]" + (item.label === "线下模式" ? " chat-offline-toggle" : "")} style={inputLocked && item.label !== "线下模式" ? { opacity: 0.35 } : undefined} aria-label={item.label} title={item.label}>
+                        {item.icon}
+                    </button>
+                ))}
                 <button onClick={onTogglePlusMenu} disabled={inputLocked} className="ui-bare-btn text-[var(--c-text)]" style={inputLocked ? { opacity: 0.35 } : undefined}>
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" /></svg>
                 </button>
@@ -1063,6 +1068,43 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                 )}
             </div>
 
+            {showToolbarSettings && (
+                <div className="chat-plus-menu" role="dialog" aria-label="自定义聊天工具栏" style={{ display: "flex", flexDirection: "column", alignItems: "stretch", gap: 8, maxHeight: "45vh", overflowY: "auto", padding: 12 }}>
+                    <div className="flex items-center justify-between gap-3">
+                        <strong className="ts-13 text-[var(--c-text)]">自定义工具栏</strong>
+                        <button type="button" className="ui-bare-btn" onClick={() => setShowToolbarSettings(false)} aria-label="关闭"><X size={18} /></button>
+                    </div>
+                    <p className="menu-desc !mt-0">勾选的工具显示在输入框下方；未勾选的工具收纳在「＋」里。可在「＋」菜单中的“管理工具栏”调整。长按工具可拖动排序。</p>
+                    <div className="flex flex-col gap-2">
+                        {toolbarActions.map(item => {
+                            const pinnedIndex = pinnedToolLabels.indexOf(item.label);
+                            return (
+                                <div key={item.label} className="flex items-center gap-2 rounded-xl px-3 py-2 text-[var(--c-text)]" style={{ border: "1px solid var(--c-border, rgba(128,128,128,.2))", fontSize: 12 }}>
+                                    <label className="flex min-w-0 flex-1 items-center gap-2">
+                                        <input type="checkbox" checked={pinnedIndex >= 0} onChange={() => togglePinnedTool(item.label)} />
+                                        <span>{item.label}</span>
+                                        <span className="ml-auto text-[var(--c-icon)]">{pinnedIndex >= 0 ? "常驻" : "＋菜单"}</span>
+                                    </label>
+                                    {pinnedIndex >= 0 && (
+                                        <span className="flex items-center gap-1">
+                                            <button type="button" className="ui-bare-btn" disabled={pinnedIndex === 0} aria-label={item.label + "上移"} onClick={() => {
+                                                const next = [...pinnedToolLabels];
+                                                [next[pinnedIndex - 1], next[pinnedIndex]] = [next[pinnedIndex], next[pinnedIndex - 1]];
+                                                savePinnedToolLabels(next);
+                                            }}>↑</button>
+                                            <button type="button" className="ui-bare-btn" disabled={pinnedIndex === pinnedToolLabels.length - 1} aria-label={item.label + "下移"} onClick={() => {
+                                                const next = [...pinnedToolLabels];
+                                                [next[pinnedIndex + 1], next[pinnedIndex]] = [next[pinnedIndex], next[pinnedIndex + 1]];
+                                                savePinnedToolLabels(next);
+                                            }}>↓</button>
+                                        </span>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
             {showPlusMenu && (
                 <div className="chat-plus-menu" ref={plusMenuContainerRef} aria-label="聊天工具栏">
                     {orderedPlusMenuItems.map((item, i) => (
@@ -1362,9 +1404,10 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
     const [regexRevision, setRegexRevision] = useState(0);
     // Whether there are unsent user messages waiting for AI generation
     const [pendingGenerate, setPendingGenerate] = useState(false);
-    // 生成期间又来了一次回复请求（如拉黑/解除拉黑事件）且被判定为忙碌丢弃：
-    // 记一笔，等当前这轮生成收尾后强制补跑一轮，不能靠 pendingGenerate（它只认「最后一条是用户消息」）
-    const pendingReplyRequestRef = useRef(false);
+    // 生成期间又来了一次回复请求（如拉黑/解除拉黑、桌宠互动）且被判定为忙碌丢弃：
+    // 记一笔（连同那一次的临时说明），等当前这轮生成收尾后强制补跑一轮，
+    // 不能靠 pendingGenerate（它只认「最后一条是用户消息」）
+    const pendingReplyRequestRef = useRef<null | { ephemeralSystemNote?: string; skipFollowUp?: boolean }>(null);
     const [chatToast, setChatToast] = useState<string | null>(null);
     const chatToastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
     // 自动生图失败：弹一次弹窗提示，关掉即消失（同一轮里多张失败只提示第一条）
@@ -1589,6 +1632,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
     const [editingResponseContent, setEditingResponseContent] = useState("");
     const [expandedVoiceCallIds, setExpandedVoiceCallIds] = useState<Set<string>>(new Set());
     const [expandedBlacklistEventIds, setExpandedBlacklistEventIds] = useState<Set<string>>(new Set());
+    const [expandedSystemNoteIds, setExpandedSystemNoteIds] = useState<Set<string>>(new Set());
     const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
     const [hasMore, setHasMore] = useState(false);
     const INITIAL_LOAD = CHAT_INITIAL_VISIBLE_MESSAGE_COUNT;
@@ -1811,6 +1855,18 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         };
         window.addEventListener("chat-messages-updated", onExternalMessageUpdate);
         return () => window.removeEventListener("chat-messages-updated", onExternalMessageUpdate);
+    }, [session.id, syncMessagesFromStorage]);
+
+    // 工具执行器等非聊天室组件直接写入的富媒体消息也必须即时进入当前消息列表。
+    useEffect(() => {
+        const onPushedFamilyCard = (e: Event) => {
+            const message = (e as CustomEvent).detail?.message as ChatMessage | undefined;
+            if (message?.sessionId === session.id && message.mediaType === "family_card") {
+                syncMessagesFromStorage();
+            }
+        };
+        window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, onPushedFamilyCard);
+        return () => window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, onPushedFamilyCard);
     }, [session.id, syncMessagesFromStorage]);
 
     // --- Background generation: reload messages when a bg API call completes ---
@@ -2414,14 +2470,29 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             const amtStr = amt != null ? `，金额:${amt}元` : "";
             sysText = `${charN}领取了${userN}的红包${amtStr}`;
             rawResponseText = `[${charN}领取了${userN}的红包]`;
+            // 角色收钱必须入角色账本，否则用户发出去的钱凭空消失。
+            if (amt != null && Number(amt) > 0) {
+                const beneficiaryId = resolveSessionCharacterId(session) || "";
+                if (beneficiaryId) {
+                    characterEarn(beneficiaryId, Number(amt), "红包", `${userN}发来的红包（${targetMsg.mediaData?.label || "红包"}）`, targetMsg.id);
+                }
+            }
         } else if (actionType === "decline_red_packet") {
             newStatus = "declined";
             sysText = `${charN}退回了${userN}的红包`;
             rawResponseText = `[${charN}退回了${userN}的红包]`;
         } else if (actionType === "accept_transfer") {
             newStatus = "received";
+            const amt = Number(targetMsg.mediaData?.amount ?? 0);
             sysText = `${charN}领取了${userN}的转账`;
             rawResponseText = `[${charN}领取了${userN}的转账]`;
+            // 转账同理：收款入角色账本；金额来自用户发送时已扣款的那笔。
+            if (amt > 0) {
+                const beneficiaryId = resolveSessionCharacterId(session) || "";
+                if (beneficiaryId) {
+                    characterEarn(beneficiaryId, amt, "转账", `${userN}转来的转账${targetMsg.mediaData?.label ? "：" + targetMsg.mediaData.label : ""}`, targetMsg.id);
+                }
+            }
         } else if (actionType === "accept_payment_request") {
             newStatus = "paid";
             sysText = `${charN}接受了${userN}的代付请求`;
@@ -3196,6 +3267,59 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 });
                 continue;
             }
+            // 角色主动给你转账/发红包：当场从角色账本扣款并入你的钱包，
+            // 否则钱凭空出现。余额不足时不出卡，改成一条系统说明。
+            if ((p.mediaType === "transfer" || p.mediaType === "red_packet") && !session.isGroup && p.mediaData?.status === "pending") {
+                const amount = Number(p.mediaData?.amount ?? 0);
+                const charId = resolveSessionCharacterId(session) || "";
+                const label = String(p.mediaData?.label || (p.mediaType === "transfer" ? "转账" : "红包"));
+                if (!charId || !Number.isFinite(amount) || amount <= 0) {
+                    pushFilteredPart(p);
+                    continue;
+                }
+                let debitOk = false;
+                let charTxId = "";
+                try {
+                    const ledger = characterSpend(charId, amount, p.mediaType === "transfer" ? "转账" : "红包", `发给${userN}的${label}`, "");
+                    charTxId = ledger.transactions[ledger.transactions.length - 1]?.id || "";
+                    debitOk = true;
+                } catch {
+                    debitOk = false;
+                }
+                if (!debitOk) {
+                    pushFilteredPart({ content: `${charN}想${p.mediaType === "transfer" ? "转" : "发"}给你 ${amount} 元，但 TA 的账本余额不足，没有发出。`, mediaType: "poke", mediaData: { pokeSender: charN, pokeTarget: userN } });
+                    continue;
+                }
+                const credit = creditWalletBalance(amount, `收到${charN}的${label}`, `${charN}${p.mediaType === "transfer" ? "转账" : "发红包"}：${label}`, p.mediaType === "transfer" ? "转账" : "红包");
+                const deposited = credit.ok && Boolean(credit.transaction);
+                pushFilteredPart({
+                    ...p,
+                    mediaData: {
+                        ...p.mediaData,
+                        amount,
+                        characterLedgerTransactionId: charTxId,
+                        // 角色发出时已经入账；用领取入账字段占位，用户再点「领取」时不会重复加钱。
+                        ...(deposited && credit.transaction ? { walletDepositTransactionId: credit.transaction.id } : {}),
+                        ...(p.mediaType === "transfer" ? { status: "received" as const } : {}),
+                    },
+                }, (message) => {
+                    if (p.mediaType === "red_packet" && deposited) {
+                        // 到账是钱包流水，不是角色说的话：用系统消息居中展示，别让它变成角色气泡。
+                        window.setTimeout(() => {
+                            pushChatMessage({
+                                sessionId: session.id,
+                                role: "system",
+                                content: `你收到了${charN}发来的红包 ${amount} 元，已存入钱包。`,
+                                status: "sent",
+                                createdAt: new Date(Date.now() + 1000).toISOString(),
+                                responseBatchId: createResponseBatchId(),
+                            });
+                        }, 50);
+                    }
+                    void message;
+                });
+                continue;
+            }
             pushFilteredPart(p);
         }
 
@@ -3947,7 +4071,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         return staysAsleep;
     };
 
-    const triggerAIResponse = async () => {
+    const triggerAIResponse = async (replyOptions?: { ephemeralSystemNote?: string; skipFollowUp?: boolean }) => {
         // 手动点击生成/自动续写时，如果最后一条是角色消息，视为明确唤醒指令。
         // 普通发送消息仍由 shouldSuppressLifeSleepReply 按 5–10 条未回复消息累计判断。
         const newestBeforeGenerate = loadChatMessages(session.id);
@@ -4173,6 +4297,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 const result = await generateChatCompletion(session, latestMessages, {
                     appTags: theaterMode ? ["chat"] : ["chat", "text"],
                     signal: generationRun.controller.signal,
+                    // 桌宠互动这类一次性上下文：只进本轮请求，不落库、不进历史。
+                    ephemeralSystemNote: replyOptions?.ephemeralSystemNote,
                 }, {
                     onReasoning: (t) => { pendingReasoning = t; },
                     onStreamDelta: (delta) => {
@@ -4262,7 +4388,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     const lifeCharacterId = resolveSessionCharacterId(session);
                     if (lifeCharacterId && isCharacterCoPresentInLifeScene(lifeCharacterId)) {
                         cancelFollowUp(session.id);
-                    } else {
+                    } else if (replyOptions?.skipFollowUp !== true) {
                         scheduleFollowUp(session.id, 0, lastSendResult.stateValues);
                     }
                     const isHidden = !mountedRef.current || !isChatRoomElementVisible(wrapperRef.current);
@@ -4298,14 +4424,15 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 // 保证角色不会对生成期间发生的事件浑然不知；这类请求不满足下面
                 // 「最后一条是用户消息」的 pendingGenerate 兜底条件，必须单独处理
                 if (pendingReplyRequestRef.current) {
-                    pendingReplyRequestRef.current = false;
+                    const pendingOptions = pendingReplyRequestRef.current;
+                    pendingReplyRequestRef.current = null;
                     const latestMsgs = loadChatMessages(session.id);
                     const latestUser = [...latestMsgs].reverse().find(message => message.role === "user");
                     const latestSystem = [...latestMsgs].reverse().find(message => message.role === "system");
                     const userSupersededSystemEvent = !!latestUser && !!latestSystem
                         && new Date(latestUser.createdAt).getTime() > new Date(latestSystem.createdAt).getTime();
                     if (!userSupersededSystemEvent) {
-                        void triggerAIResponse();
+                        void triggerAIResponse(pendingOptions);
                     }
                     // If the user spoke after the queued system event, the newest user turn
                     // wins; do not launch a stale second generation that can answer off-topic.
@@ -4344,6 +4471,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             const detail = (event as CustomEvent<{
                 sessionId?: string;
                 characterId?: string;
+                ephemeralSystemNote?: string;
+                skipFollowUp?: boolean;
                 handled?: boolean;
                 busy?: boolean;
             }>).detail;
@@ -4363,10 +4492,18 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             // 且不会再补一轮「知情反应」）。用 pendingReplyRequestRef 记一笔，本轮结束后强制补跑。
             if (isGeneratingRef.current && activeGenerationRuns.has(session.id)) {
                 if (detail) detail.busy = true;
-                pendingReplyRequestRef.current = true;
+                // Keep this request's one-off note: the follow-up run after the current
+                // generation must still know what the pet interaction was about.
+                pendingReplyRequestRef.current = {
+                    ephemeralSystemNote: detail?.ephemeralSystemNote,
+                    skipFollowUp: detail?.skipFollowUp === true,
+                };
                 return;
             }
-            void triggerAIResponse();
+            void triggerAIResponse({
+                ephemeralSystemNote: detail?.ephemeralSystemNote,
+                skipFollowUp: detail?.skipFollowUp === true,
+            });
         };
 
         window.addEventListener(CHAT_REQUEST_REPLY_EVENT, handleCustomAppReplyRequest);
@@ -4423,7 +4560,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         cancelOfflineGenerationRun(session.id);
         if (supersedingInFlightTurn) {
             cancelGenerationRun(session.id);
-            pendingReplyRequestRef.current = false;
+            pendingReplyRequestRef.current = null;
             isGeneratingRef.current = false;
             setIsGenerating(false);
             clearGenerationLock(session.id);
@@ -4449,7 +4586,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
 
         const commitSendText = (currentText: string) => {
             // A new user message supersedes stale requests raised by older life/system events.
-            pendingReplyRequestRef.current = false;
+            pendingReplyRequestRef.current = null;
             // A newly committed user turn invalidates any server-side fallback for the older turn.
             void cancelBailoutKey("reply:" + session.id);
             // 掷骰子：整条消息就是骰子图标时，发骰子气泡（内容仅图标），
@@ -5795,6 +5932,38 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
     // 的「发起语音通话」留痕早被挤出窗口。只扫窗口时找不到起点，整段折不起来，
     // 连「N条消息」都看不到——用户实报的就是这个（手动往上翻把起点加载进来就正常了，
     // 正是窗口截断的铁证）。
+    // ── 连续系统条目折叠 ──
+    // 桌宠互动、备忘录组合工具、换头像这类系统留痕会一条条堆在聊天流里。
+    // 连续 SYSTEM_NOTE_FOLD_MIN 条以上折成一条横条：默认收起，点开后每条仍按原来的小横条显示。
+    // 通话留痕交给上面的通话分组，不在这里重复折叠。
+    const systemNoteGroups = useMemo(() => {
+        type NoteGroup = { startIdx: number; memberIndices: number[]; startId: string };
+        const groups: NoteGroup[] = [];
+        const memberSet = new Set<number>();
+        // 多选模式下每条都要能单独勾，所以不折。
+        const foldable = (message: RenderChatMessage) => !isMultiSelectMode
+            && uiRole(message) === "system" && !isCallSysMsg(message);
+        // tool_result / tool_call / 空 assistant 回合在界面上完全不渲染；
+        // 它们夹在系统条目之间时不能切断折叠段，否则备忘录组合工具每次都会拆成一串单条。
+        const hiddenBetween = (message: RenderChatMessage) => isHiddenChatFlowMessage(message);
+        let run: number[] = [];
+        const close = () => {
+            if (run.length >= SYSTEM_NOTE_FOLD_MIN) {
+                groups.push({ startIdx: run[0], memberIndices: run, startId: projectedMessages[run[0]].id });
+                run.forEach(index => memberSet.add(index));
+            }
+            run = [];
+        };
+        projectedMessages.forEach((message, index) => {
+            if (hiddenBetween(message)) return;
+            if (foldable(message)) run.push(index);
+            else close();
+        });
+        close();
+        const startIdxToGroup = new Map(groups.map(group => [group.startIdx, group] as const));
+        return { memberSet, startIdxToGroup };
+    }, [projectedMessages, isMultiSelectMode]);
+
     const voiceCallGroups = useMemo(() => {
         type CallRange = {
             startMsgId: string;
@@ -6588,6 +6757,67 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     // Skip messages that belong to a voice call group (rendered above)
                     if (voiceCallGroups.memberSet.has(idx)) return null;
 
+                    // ── Consecutive system entries: one collapsed bar ──
+                    // 连续的系统条目只在第一条的位置画一个「N 条系统记录」横条，点开后逐条列出；
+                    // 组内其余位置不单独渲染。
+                    const noteGroup = systemNoteGroups.startIdxToGroup.get(idx);
+                    if (noteGroup || systemNoteGroups.memberSet.has(idx)) {
+                        if (!noteGroup) return null;
+                        const noteMembers = noteGroup.memberIndices
+                            .map(i => projectedMessages[i])
+                            .filter(Boolean) as RenderChatMessage[];
+                        // 被搜索跳转/右键点中的那条如果藏在折叠里，就先替用户展开。
+                        const noteExpanded = expandedSystemNoteIds.has(noteGroup.startId)
+                            || noteMembers.some(m => m.id === highlightMessageId || m.id === activeMessageId);
+                        const latestNote = noteMembers[noteMembers.length - 1];
+                        const latestNoteText = latestNote ? getSystemInstructionDisplayContent(latestNote.content) : "";
+                        return (
+                            <div key={`sysnotes-${noteGroup.startId}`} className="flex flex-col gap-1">
+                                <button
+                                    type="button"
+                                    aria-expanded={noteExpanded}
+                                    onClick={() => {
+                                        setExpandedSystemNoteIds(prev => {
+                                            const next = new Set(prev);
+                                            if (next.has(noteGroup.startId)) next.delete(noteGroup.startId);
+                                            else next.add(noteGroup.startId);
+                                            return next;
+                                        });
+                                    }}
+                                    className="chat-sys-msg chat-system-notes-toggle mx-auto"
+                                >
+                                    <span>{noteMembers.length} 条系统记录</span>
+                                    {!noteExpanded && latestNoteText && (
+                                        <span className="chat-system-notes-preview">最近：{latestNoteText}</span>
+                                    )}
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
+                                        className="ui-chevron-down-flip shrink-0" {...(noteExpanded ? { "data-open": "" } : {})}>
+                                        <polyline points="6 9 12 15 18 9" />
+                                    </svg>
+                                </button>
+                                {noteExpanded && (
+                                    <div className="chat-system-notes-members">
+                                        {noteMembers.map((noteMsg) => (
+                                            <div
+                                                key={noteMsg.id}
+                                                onPointerDown={(e) => { e.stopPropagation(); handleMessagePointerDown(e, noteMsg.id); }}
+                                                onPointerUp={(e) => handleMessagePointerUp(e)}
+                                                onPointerCancel={handleMessagePointerCancel}
+                                                onPointerLeave={handleMessagePointerCancel}
+                                                onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(noteMsg.id, { x: e.clientX, y: e.clientY }); }}
+                                                className="chat-sys-msg break-all max-w-[90%] relative cursor-pointer text-left"
+                                                {...(activeMessageId === noteMsg.id ? { "data-active": "" } : {})}
+                                            >
+                                                <span>{getSystemInstructionDisplayContent(noteMsg.content)}</span>
+                                                {activeMessageId === noteMsg.id && renderDeleteOnlyContextMenu(() => handleDeleteMessage(getStoredActionMessageId(noteMsg)))}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    }
+
                     const renderMsg = msg;
                     const isSystemInstruction = isSystemInstructionMessage(renderMsg);
                     const isCompactSystemInstruction = isSystemInstruction && renderMsg.mediaData?.compactSystemInstruction === true;
@@ -6849,7 +7079,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                                                 onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); },
                                             } : {})}
                                             className={`chat-bubble-role-${msg.role} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
-                                            style={isStandaloneHtmlPreview ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
+                                            style={isStandaloneHtmlPreview || renderMsg.mediaType === "family_card" ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
                                             data-ui={msg.role === "user" ? "bubble-user" : "bubble-bot"}
                                             data-msg-id={msg.id}
                                             {...(activeMessageId === msg.id ? { "data-active": "" } : {})}
@@ -6861,7 +7091,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                                                 msg={renderMsg}
                                                 displayContent={msg.displayProjected ? undefined : bubbleDisplayContent}
                                                 charName={character?.name}
-                                                userName={userIdentity?.name || "你"}
+                                                userName={userIdentity?.name}
                                                 groupSize={session.isGroup ? (session.participantIds?.length || 0) + (session.isSpectator ? 0 : 1) : undefined}
                                                 onShowDetail={setMediaDetailMsg}
                                                 characterId={msg.senderCharacterId || resolveSessionCharacterId(session) || ""}

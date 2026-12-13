@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # 在 Termux 上安装 doremy 本地视频解析服务（Android 友好版）
 #
-#   curl -fsSL https://raw.githubusercontent.com/Zyxxx1203/doremy.float.phone/main/tools/video-resolver/install-android.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/doremy1203/doremy.float.phone/main/tools/video-resolver/install-android.sh | bash
 #
 # 和 install-termux.sh 的区别：
 #   * 不装 fastapi / uvicorn / pydantic —— Android 上没有 android_arm64 轮子，
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 APP_DIR="$HOME/.doremy-video-resolver"
-RAW_BASE="https://raw.githubusercontent.com/Zyxxx1203/doremy.float.phone/main/tools/video-resolver"
+RAW_BASE="https://raw.githubusercontent.com/doremy1203/doremy.float.phone/main/tools/video-resolver"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 
 echo "[1/4] 安装 python / ffmpeg / curl …"

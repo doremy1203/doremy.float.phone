@@ -24,7 +24,7 @@
 ### Android / Termux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Zyxxx1203/doremy.float.phone/main/tools/video-resolver/install-android.sh | bash
+curl -fsSL https://raw.githubusercontent.com/doremy1203/doremy.float.phone/main/tools/video-resolver/install-android.sh | bash
 ```
 
 脚本会 `pkg install python ffmpeg curl`、`pip install yt-dlp`，把服务装到 `~/.doremy-video-resolver`，并写入三个命令：

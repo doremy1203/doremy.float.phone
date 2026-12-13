@@ -34,7 +34,7 @@ const lifeEngineSource = await readFile(new URL("../components/life/life-engine-
 assert.match(lifeEngineSource, /actorId.*actorType.*actorName/);
 assert.match(lifeEngineSource, /parseGuidedScheduleResponse\(result\.content\.trim\(\)/);
 const lifeSchedulerSource = await readFile(new URL("../lib/life/life-proactive-scheduler.ts", import.meta.url), "utf8");
-assert.match(lifeSchedulerSource, /resolveSessionCharacterId\(item\) === character\.id/);
+assert.match(lifeSchedulerSource, /LIFE_CLOUD_PROACTIVE_ENABLED/);
 
 
 

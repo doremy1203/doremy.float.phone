@@ -22,11 +22,14 @@ import {
     getEnabledTools,
     toolNameMatches,
 } from "./tool-storage";
+import { buildSearchRequest, formatSearchResults, normalizeSearchProvider, parseSearchResponse, searchProviderMeta, type SearchProviderId } from "./search-providers";
 import { executeCustomAppToolCall } from "./custom-app-tool-runtime";
+import { executeCharacterMusicTool, isCharacterMusicToolName } from "./character-music-tools";
 import { executeLifeToolCall, isLifeToolName } from "./life/life-tools";
 import { appendLifeTimelineEntry, loadVirtualLifeState, saveVirtualLifeState } from "./life/life-storage";
 import { characterWorkspace, agentComputerRequest, isAgentComputerConfigured } from "./agent-computer";
-import { CHARACTER_ECONOMY_CAPABILITY_ID, ANONYMOUS_QA_CAPABILITY_ID, CHARACTER_APP_LOCK_CAPABILITY_ID, MEMO_CAPABILITY_ID, AGENT_COMPUTER_CAPABILITY_ID, CHECK_IN_REQUEST_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, DEVICE_ACTION_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHOTO_WALL_CAPABILITY_ID, PERCEPTION_READ_CAPABILITY_ID, PHONE_WIDGET_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, SYSTEM_CALENDAR_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability, getInternalCapabilitySubToolDefinitions } from "./internal-capability-storage";
+import { CHARACTER_ECONOMY_CAPABILITY_ID, ANONYMOUS_QA_CAPABILITY_ID, CHARACTER_APP_LOCK_CAPABILITY_ID, DUAL_PET_CAPABILITY_ID, MEMO_CAPABILITY_ID, AGENT_COMPUTER_CAPABILITY_ID, CHECK_IN_REQUEST_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, DEVICE_ACTION_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, LOCAL_MUSIC_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHOTO_WALL_CAPABILITY_ID, PERCEPTION_READ_CAPABILITY_ID, PHONE_WIDGET_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, REALITY_BRIDGE_RULE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, SYSTEM_CALENDAR_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability, getInternalCapabilitySubToolDefinitions } from "./internal-capability-storage";
+import { petUserName, requestPetToolAction, type PetToolAction } from "./dual-pet-chat-log";
 import { createPhotoWallId, loadPhotoWallState, savePhotoWallState, type PhotoWallDoodle, type PhotoWallCreationRecord, type PhotoWallPhoto } from "./photo-wall-storage";
 import { generateImageFromConfiguredApi } from "./image-generation-service";
 import {
@@ -38,7 +41,7 @@ import {
     loadPerceptionStatus,
     markQueryPerformed,
 } from "./perception";
-import { notifyDeviceAction, runDeviceAction, listInstalledApps, appLockStart, appLockStop, appLockTemporaryPass, appLockStatus, appLockReveal } from "./device-action";
+import { notifyDeviceAction, runDeviceAction, listInstalledApps, appLockStart, appLockSchedule, appLockStop, appLockTemporaryPass, appLockStatus, appLockReveal } from "./device-action";
 import { renderWidgetHtml, injectWidgetCss } from "./widget/template";
 import { canGenerateAvatar, generateWidgetAvatar } from "./widget/avatar";
 import { loadWidgetConfig, saveWidgetData, loadWidgetData, loadWidgetProfiles, loadWidgetProfileData, saveWidgetProfileData } from "./widget/storage";
@@ -54,20 +57,24 @@ import {
     loadSystemCalendarConfig,
     readSystemCalendarEvents,
 } from "./system-calendar";
-import { bridgeConnection, loadBridgeDataItems, loadBridgeShortcutActions, readAllBridgeStateSnapshots, readBridgeStateSnapshot } from "./reality-bridge/storage";
+import { bridgeConnection, loadBridgeDataItems, loadBridgeRules, loadBridgeShortcutActions, readAllBridgeStateSnapshots, readBridgeStateSnapshot, saveBridgeRules } from "./reality-bridge/storage";
+import { defaultOfflineReplies, REALITY_BRIDGE_SIGNALS } from "./reality-bridge/defaults";
+import { syncNativeRealityBridgeRules } from "./reality-bridge/native-sync";
+import type { BridgeRule } from "./reality-bridge/types";
 import { createShortcutCommand, deliverShortcutCommand, waitForShortcutCommand } from "./shortcut-command-client";
 import { loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
 import type { MemoryEntry } from "./memory-types";
 import { loadCharacters } from "./character-storage";
 import { characterEarn, characterSpend, ensureCharacterLedger, loadCharacterLedger } from "./economy/character-ledger";
-import { createFamilyCardForCharacter, loadFamilyCards, spendWithFamilyCard } from "./economy/family-card";
+import { createFamilyCardForCharacter, loadFamilyCardTransactions, loadFamilyCards, spendWithFamilyCard } from "./economy/family-card";
 import { answerAnonymousQuestion, askAnonymousQuestion, loadAnonymousQa } from "./anonymous-qa";
 import { depositToJointFund, loadJointFundTransactions, loadJointFunds, setJointFundPlanForCharacter } from "./economy/joint-fund";
 import { recordWalletBookkeeping } from "./wallet-storage";
-import { createOrGetSession, loadChatMessages, loadChatSessions, resolveSessionCharacterId } from "./chat-storage";
+import { createOrGetSession, loadChatMessages, loadChatSessions, pushChatMessage, resolveSessionCharacterId, updateChatMessage } from "./chat-storage";
 import { readCustomAppCollection } from "./custom-app-storage";
 import { FOCUS_COMPANION_APP_ID } from "./builtin-apps/focus-companion-meta";
 import { makeNativeToolName } from "./native-tool-name";
+import { ensureLocalMusicPermission, getLocalMusicState, listLocalMusic, listLocalMusicPage, pauseLocalMusic, playFromMusicSearch, playLocalMusic, resumeLocalMusic, setLocalMusicQueue } from "./shell-music";
 import {
     deleteCalendarScheduleItem,
     loadCalendarWeekPlan,
@@ -171,6 +178,9 @@ export type ToolResult = {
     continueConversation?: boolean;
     persistToHistory?: boolean;
     userNotice?: string;
+    /** The result already has its own record in the chat (a pet interaction);
+     *  no separate tool-notice line is added. */
+    quiet?: boolean;
     pendingApproval?: boolean;
     pendingRequest?: MemoryWriteRequest;
     mediaAttachments?: MediaAttachment[];
@@ -276,33 +286,23 @@ async function proxyFetch(
 }
 
 export async function testBuiltinSearchConnection(
-    provider: "deepseek" | "tavily",
+    provider: SearchProviderId,
     apiKey: string,
+    baseUrl = "",
 ): Promise<{ resultCount: number; message: string }> {
-    const key = apiKey.trim();
-    if (!key) throw new Error("请先填写 API Key。");
-    const url = provider === "deepseek" ? "https://api.deepseek.com/v1/tools/search" : "https://api.tavily.com/search";
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    const body = provider === "deepseek"
-        ? { query: "OpenAI", count: 1, need_content: false }
-        : { api_key: key, query: "OpenAI", search_depth: "basic", max_results: 1, include_answer: false };
-    if (provider === "deepseek") headers.Authorization = "Bearer " + key;
-    const response = await proxyFetch(url, { method: "POST", headers, body, timeoutMs: 20000 });
-    let payload: Record<string, unknown> = {};
-    try { payload = JSON.parse(response.text) as Record<string, unknown>; }
-    catch {
-        if (response.status < 200 || response.status >= 300) throw new Error("接口返回 HTTP " + response.status + "：" + response.text.slice(0, 240));
-        throw new Error("接口返回了无法识别的数据，请检查代理或服务商接口。");
-    }
+    const meta = searchProviderMeta(provider);
+    if (!meta.keyOptional && !apiKey.trim()) throw new Error("请先填写 " + meta.keyLabel + "。");
+    const request = buildSearchRequest({ provider, apiKey, query: "OpenAI", count: 1, baseUrl });
+    const response = await proxyFetch(request.url, { method: request.method, headers: request.headers, body: request.body, timeoutMs: 20000 });
     if (response.status < 200 || response.status >= 300) {
-        const error = payload.error;
-        const detail = typeof error === "string" ? error : error && typeof error === "object" && "message" in error
-            ? String((error as { message?: unknown }).message || JSON.stringify(error))
-            : String(payload.message || payload.detail || response.text);
-        throw new Error("HTTP " + response.status + "：" + detail.slice(0, 240));
+        throw new Error("HTTP " + response.status + "：" + response.text.slice(0, 240));
     }
-    const results = Array.isArray(payload.results) ? payload.results : [];
-    return { resultCount: results.length, message: results.length ? "连接成功，已返回 " + results.length + " 条搜索结果。" : "接口连接成功，但测试关键词没有返回结果。" };
+    const parsed = parseSearchResponse(provider, response.text);
+    if (parsed.error) throw new Error(parsed.error);
+    return {
+        resultCount: parsed.results.length,
+        message: parsed.results.length ? "连接成功，已返回 " + parsed.results.length + " 条搜索结果。" : "接口连接成功，但测试关键词没有返回结果。",
+    };
 }
 
 // 直连模式：浏览器直接请求 MCP（本机/局域网地址服务端代理天然不可达且被 SSRF 防线拦截）。
@@ -999,6 +999,8 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (isCharacterEconomyToolName(call.name)) return executeCharacterEconomyTool(call, context);
     if (isAnonymousQaToolName(call.name)) return executeAnonymousQaTool(call, context);
     if (isAppLockToolName(call.name)) return executeAppLockTool(call, context);
+    if (isCharacterMusicToolName(call.name)) return executeCharacterMusicTool(call, context);
+    if (isDualPetToolName(call.name)) return executeDualPetTool(call, context);
     if (isNoteWallToolName(call.name)) return executeNoteWallTool(call, context);
     if (isPhotoWallToolName(call.name)) return executePhotoWallTool(call, context);
     if (isMusicControlToolName(call.name)) return executeMusicControlTool(call, context);
@@ -1017,6 +1019,7 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (call.name === "写入系统日历") return executeSystemCalendarWriteTool(call);
     if (call.name === "在桌面留句话") return executePhoneWidgetTool(call, context);
     if (call.name === "请求看屏幕") return executeCheckInRequestTool(call, context);
+    if (isRealityBridgeRuleToolName(call.name)) return executeRealityBridgeRuleTool(call, context);
     if (isRealityBridgeToolName(call.name)) return executeRealityBridgeTool(call, context);
     if (call.name === "稍后主动联系" || call.name === "设置定时醒来") return executeTimedWakeTool(call, context);
 
@@ -1623,6 +1626,266 @@ async function shortcutResultMedia(
     return [{ type, url: attachmentUrl, title: typeof record.title === "string" ? record.title.slice(0, 120) : undefined }];
 }
 
+function isRealityBridgeRuleToolName(name: string): boolean {
+    return name === "查看联动规则"
+        || name === "创建联动规则"
+        || name === "修改联动规则"
+        || name === "设置联动规则启用"
+        || name === "删除联动规则";
+}
+
+const BRIDGE_RULE_SIGNAL_ALIASES: Record<string, string> = {
+    "电量低": "电量偏低",
+    "低电量": "电量偏低",
+    "电量变低": "电量偏低",
+    "充电": "充电开始",
+    "插电": "充电开始",
+    "拔电": "充电结束",
+    "wifi": "连接到 WiFi",
+    "wi-fi": "连接到 WiFi",
+    "连接wifi": "连接到 WiFi",
+    "连接wi-fi": "连接到 WiFi",
+    "移动网络": "网络切换到移动网络",
+    "流量": "网络切换到移动网络",
+    "断网": "网络断开",
+    "回家": "回到手机",
+    "回到小手机": "回到手机",
+    "回来": "回到手机",
+    "刷太久": "长时间使用",
+    "连续使用": "长时间使用",
+    "应用累计": "应用用太久",
+    "累计使用": "应用用太久",
+    "熬夜": "深夜还醒着",
+    "晚睡": "深夜还醒着",
+    "第一次打开": "今天第一次打开",
+    "每日首次": "今天第一次打开",
+    "久未聊天": "很久没聊天",
+    "久坐": "久坐不动",
+    "睡醒": "睡醒了",
+};
+
+function normalizeBridgeRuleSignal(value: unknown): string {
+    const raw = String(value ?? "").trim();
+    if (!raw) throw new Error("需要 signal（触发信号）");
+    if (raw === "*") return "*";
+    const exact = REALITY_BRIDGE_SIGNALS.find(signal => signal === raw);
+    if (exact) return exact;
+    const alias = BRIDGE_RULE_SIGNAL_ALIASES[raw.toLowerCase()];
+    if (alias) return alias;
+    const loose = REALITY_BRIDGE_SIGNALS.find(signal => raw.includes(signal) || signal.includes(raw));
+    if (loose) return loose;
+    throw new Error(`不支持的触发信号「${raw}」。可用：${REALITY_BRIDGE_SIGNALS.join("、")}`);
+}
+
+function normalizeBridgeRuleAction(value: unknown): "chat" | "notify" | "lockApp" {
+    const raw = String(value ?? "").trim();
+    if (!raw) throw new Error("需要 action（chat / notify / lockApp）");
+    const lower = raw.toLowerCase();
+    if (lower === "chat" || /回复|聊天|说话/.test(raw)) return "chat";
+    if (lower === "notify" || /通知|提醒/.test(raw)) return "notify";
+    if (lower === "lockapp" || /锁/.test(raw)) return "lockApp";
+    throw new Error("action 只能是 chat（角色回复）、notify（只发通知）或 lockApp（锁应用）");
+}
+
+function bridgeRuleActionLabel(rule: BridgeRule): string {
+    if (rule.actions.tool?.name === "锁应用") return "锁应用";
+    if (rule.actions.chat?.requestReply) return "角色回复";
+    if (rule.actions.chat) return "写入聊天";
+    if (rule.actions.notify) return "系统通知";
+    if (rule.actions.deviceAction) return "设备动作";
+    if (rule.actions.shortcut) return "快捷动作";
+    if (rule.actions.memory) return "写入记忆";
+    return "其他动作";
+}
+
+function bridgeRuleSummary(rule: BridgeRule): string {
+    return [
+        `id=${rule.id}`,
+        `名称=${rule.name}`,
+        `信号=${rule.matchType}`,
+        `应用=${rule.payloadFilter || "不限"}`,
+        `动作=${bridgeRuleActionLabel(rule)}`,
+        `冷却=${rule.cooldownMinutes || 0}分钟`,
+        `状态=${rule.enabled ? "启用" : "停用"}`,
+    ].join("；");
+}
+
+function clampBridgeMinutes(value: unknown, fallback: number, min: number, max: number): number {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(number)));
+}
+
+function buildBridgeRuleActions(
+    action: "chat" | "notify" | "lockApp",
+    characterId: string,
+    appName: string,
+    durationMinutes: number,
+): BridgeRule["actions"] {
+    if (action === "lockApp") {
+        return {
+            tool: {
+                name: "锁应用",
+                args: {
+                    // With a named app the native/web executor can match it directly;
+                    // otherwise the triggered app is parsed from the signal payload.
+                    app: appName || "{payload}",
+                    durationMinutes,
+                },
+                characterId,
+            },
+        };
+    }
+    if (action === "notify") return { notify: true };
+    return { chat: { characterId, role: "system", requestReply: true } };
+}
+
+async function executeRealityBridgeRuleTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(REALITY_BRIDGE_RULE_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return { name: call.name, success: false, error: "「现实桥联动」能力未启用（工具箱 → 内置能力）", continueConversation: false, persistToHistory: false };
+    }
+    if (!isSupportedChatToolContext(context)) {
+        return { name: call.name, success: false, error: "现实桥联动工具只能在一对一私聊中使用", continueConversation: false, persistToHistory: false };
+    }
+    const characterId = context.characterId;
+    try {
+        const rules = loadBridgeRules();
+        if (call.name === "查看联动规则") {
+            if (rules.length === 0) return { name: call.name, success: true, data: "现在还没有现实桥联动规则。", userNotice: "看了一下联动规则" };
+            return {
+                name: call.name,
+                success: true,
+                data: rules.map(bridgeRuleSummary).join("\n"),
+                userNotice: "看了一下联动规则",
+            };
+        }
+        if (call.name === "创建联动规则") {
+            const signal = normalizeBridgeRuleSignal(call.args?.signal);
+            const action = normalizeBridgeRuleAction(call.args?.action);
+            const appSignal = signal === "应用用太久" || signal === "长时间使用";
+            const appName = appSignal ? String(call.args?.appName ?? "").trim().slice(0, 40) : "";
+            if (action === "lockApp" && signal !== "应用用太久" && signal !== "长时间使用") {
+                throw new Error("锁应用只能用于「应用用太久」或「长时间使用」信号");
+            }
+            const duplicate = rules.find(rule => !rule.schedule
+                && rule.matchType === signal
+                && (rule.payloadFilter || "") === appName
+                && bridgeRuleActionLabel(rule) === (action === "lockApp" ? "锁应用" : action === "notify" ? "系统通知" : "角色回复"));
+            if (duplicate) {
+                return {
+                    name: call.name,
+                    success: false,
+                    error: `已经有同样的规则了（id=${duplicate.id}），请用「修改联动规则」调整，不要重复创建。`,
+                    userNotice: "已经有一条类似规则",
+                };
+            }
+            const rule: BridgeRule = {
+                id: `rule_agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                name: String(call.args?.name ?? "").trim().slice(0, 40)
+                    || `${signal} · ${action === "lockApp" ? "锁应用" : action === "notify" ? "通知" : "回应"}`,
+                matchType: signal,
+                payloadFilter: appName,
+                enabled: call.args?.enabled !== false,
+                process: { mode: "raw", template: "", prompt: "" },
+                actions: buildBridgeRuleActions(action, characterId, appName, clampBridgeMinutes(call.args?.durationMinutes, 30, 1, 360)),
+                cooldownMinutes: clampBridgeMinutes(call.args?.cooldownMinutes, action === "lockApp" ? 120 : 60, 0, 10080),
+                delayMinutes: clampBridgeMinutes(call.args?.delayMinutes, 0, 0, 10080),
+                offlineReplies: defaultOfflineReplies(signal),
+                createdAt: new Date().toISOString(),
+            };
+            const next = [...rules, rule];
+            saveBridgeRules(next);
+            const synced = syncNativeRealityBridgeRules(next);
+            return {
+                name: call.name,
+                success: true,
+                data: `已创建联动：${bridgeRuleSummary(rule)}${synced ? "；已同步到手机原生后台" : ""}`,
+                userNotice: `建好了一条联动：${rule.name}`,
+            };
+        }
+        if (call.name === "修改联动规则") {
+            const id = String(call.args?.id ?? "").trim();
+            const existing = rules.find(rule => rule.id === id);
+            if (!existing) throw new Error("找不到这条规则，请先调用「查看联动规则」");
+            const signal = call.args?.signal === undefined ? existing.matchType : normalizeBridgeRuleSignal(call.args.signal);
+            const action = call.args?.action === undefined
+                ? (existing.actions.tool?.name === "锁应用" ? "lockApp" : existing.actions.chat?.requestReply ? "chat" : existing.actions.notify ? "notify" : "chat")
+                : normalizeBridgeRuleAction(call.args.action);
+            const appSignal = signal === "应用用太久" || signal === "长时间使用";
+            if (action === "lockApp" && !appSignal) throw new Error("锁应用只能用于「应用用太久」或「长时间使用」信号");
+            const appName = call.args?.appName === undefined
+                ? (appSignal ? existing.payloadFilter || "" : "")
+                : (appSignal ? String(call.args.appName ?? "").trim().slice(0, 40) : "");
+            const duration = clampBridgeMinutes(
+                call.args?.durationMinutes ?? (existing.actions.tool?.args?.durationMinutes as number | undefined),
+                30, 1, 360,
+            );
+            const updated: BridgeRule = {
+                ...existing,
+                name: call.args?.name === undefined ? existing.name : String(call.args.name).trim().slice(0, 40) || existing.name,
+                matchType: signal,
+                payloadFilter: appName,
+                enabled: call.args?.enabled === undefined ? existing.enabled : call.args.enabled !== false,
+                actions: buildBridgeRuleActions(action, characterId, appName, duration),
+                cooldownMinutes: call.args?.cooldownMinutes === undefined
+                    ? existing.cooldownMinutes
+                    : clampBridgeMinutes(call.args.cooldownMinutes, existing.cooldownMinutes || 0, 0, 10080),
+                delayMinutes: call.args?.delayMinutes === undefined
+                    ? existing.delayMinutes
+                    : clampBridgeMinutes(call.args.delayMinutes, existing.delayMinutes || 0, 0, 10080),
+                offlineReplies: existing.offlineReplies ?? defaultOfflineReplies(signal),
+            };
+            const next = rules.map(rule => rule.id === id ? updated : rule);
+            saveBridgeRules(next);
+            const synced = syncNativeRealityBridgeRules(next);
+            return {
+                name: call.name,
+                success: true,
+                data: `已修改联动：${bridgeRuleSummary(updated)}${synced ? "；已同步到手机原生后台" : ""}`,
+                userNotice: `改好了：${updated.name}`,
+            };
+        }
+        if (call.name === "设置联动规则启用") {
+            const id = String(call.args?.id ?? "").trim();
+            const existing = rules.find(rule => rule.id === id);
+            if (!existing) throw new Error("找不到这条规则，请先调用「查看联动规则」");
+            const enabled = call.args?.enabled !== false;
+            const next = rules.map(rule => rule.id === id ? { ...rule, enabled } : rule);
+            saveBridgeRules(next);
+            syncNativeRealityBridgeRules(next);
+            return {
+                name: call.name,
+                success: true,
+                data: `已${enabled ? "启用" : "停用"}：${existing.name}`,
+                userNotice: `已${enabled ? "开启" : "关闭"}「${existing.name}」`,
+            };
+        }
+        if (call.name === "删除联动规则") {
+            const id = String(call.args?.id ?? "").trim();
+            const existing = rules.find(rule => rule.id === id);
+            if (!existing) throw new Error("找不到这条规则，请先调用「查看联动规则」");
+            const next = rules.filter(rule => rule.id !== id);
+            saveBridgeRules(next);
+            syncNativeRealityBridgeRules(next);
+            return {
+                name: call.name,
+                success: true,
+                data: `已删除联动：${existing.name}`,
+                userNotice: `删掉了「${existing.name}」`,
+            };
+        }
+        return { name: call.name, success: false, error: "未知的联动规则操作" };
+    } catch (error) {
+        return {
+            name: call.name,
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+            userNotice: "联动规则操作失败",
+        };
+    }
+}
+
 async function executeRealityBridgeTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
     const capability = getInternalCapability(REALITY_BRIDGE_CAPABILITY_ID);
     if (!capability || !capability.enabled || capability.mode === "off") {
@@ -1759,8 +2022,21 @@ function isPhotoWallToolName(name: string): boolean {
     return name === "查看照片墙" || name === "添加照片到照片墙" || name === "在照片墙涂鸦";
 }
 
+function isLocalMusicToolName(name: string): boolean {
+    return name === "搜索本地音乐"
+        || name === "播放本地音乐"
+        || name === "暂停本地音乐"
+        || name === "继续播放本地音乐"
+        || name === "下一首本地音乐"
+        || name === "浏览本地音乐"
+        || name === "随机播放本地音乐"
+        || name === "查看本地音乐状态"
+        || name === "用音乐应用播放";
+}
+
 function isMusicControlToolName(name: string): boolean {
-    return name === "查看音乐状态"
+    return isLocalMusicToolName(name)
+        || name === "查看音乐状态"
         || name === "查看音乐库概览"
         || name === "查看歌单歌曲"
         || name === "搜索音乐"
@@ -2575,6 +2851,19 @@ function latestCharacterAffinity(characterId: string): number {
     return 0;
 }
 
+/** App-lock schedule times: ISO strings, local date-time strings, and epoch ms
+ *  (models sometimes pass a timestamp number; `new Date(String(number))` is invalid). */
+function parseAppLockTimestamp(value: unknown): number {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    const text = String(value ?? "").trim();
+    if (!text) return Number.NaN;
+    if (/^\d{10,13}$/.test(text)) {
+        const number = Number(text);
+        return text.length <= 10 ? number * 1000 : number;
+    }
+    return new Date(text).getTime();
+}
+
 async function executeAppLockTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
     const capability = getInternalCapability(CHARACTER_APP_LOCK_CAPABILITY_ID);
     if (!capability || !capability.enabled || capability.mode === "off") {
@@ -2639,30 +2928,109 @@ async function executeAppLockTool(call: ToolCall, context?: ToolExecutionContext
                 persistToHistory: false,
             };
         }
-        const wanted = String(call.args?.app || "").trim();
-        if (!wanted) throw new Error("需要 app（应用名或包名）");
+        // 使用时长规则在原生层按触发应用锁定；显式多应用工具仍走 appLockStart 的多目标路径。
+        const requested = (Array.isArray(call.args?.apps) ? call.args.apps as unknown[] : [call.args?.app])
+            // 现实桥旧规则会把多个应用写成 "小红书,星布谷地"；统一拆成多个目标。
+            .flatMap(value => String(value || "").split(/[,，、]/))
+            .map(value => value.trim())
+            .filter(Boolean);
+        const wantedNames = requested.slice(0, 10);
+        if (!wantedNames.length) throw new Error("需要 app 或 apps（应用名或包名）");
         const apps = listInstalledApps();
         if (!apps.ok) throw new Error(apps.reason || "读不到应用列表");
         const norm = (v: string) => v.trim().toLowerCase();
-        const app = apps.apps.find(a => norm(a.package) === norm(wanted))
-            || apps.apps.find(a => norm(a.label) === norm(wanted))
-            || apps.apps.find(a => norm(a.label).includes(norm(wanted)) || norm(wanted).includes(norm(a.label)));
-        if (!app) throw new Error("找不到应用：" + wanted);
+        const selected = wantedNames.map(wanted => {
+            const target = norm(wanted);
+            const exact = apps.apps.find(a => norm(a.package) === target)
+                || apps.apps.find(a => norm(a.label) === target);
+            if (exact) return exact;
+            // The signal payload carries the app label plus usage text
+            // ("QQ音乐 今天已累计使用 90 分钟"). Multiple installed labels can be
+            // substrings of it (QQ / QQ音乐), so prefer the longest label instead
+            // of whichever app happens to come first in the installed list.
+            return apps.apps
+                .filter(a => norm(a.label).includes(target) || target.includes(norm(a.label)) || norm(a.package).includes(target))
+                .sort((a, b) => b.label.length - a.label.length)[0];
+        });
+        const missing = wantedNames.filter((_, index) => !selected[index]);
+        if (missing.length) throw new Error("找不到应用：" + missing.join("、"));
+        const uniqueApps = [...new Map(selected.filter(Boolean).map(app => [app!.package, app!])).values()];
+        const targets = uniqueApps.map(app => app.package);
+        const labels = Object.fromEntries(uniqueApps.map(app => [app.package, app.label]));
+        const style = call.args?.style && typeof call.args.style === "object" ? call.args.style : {};
+        const sessionId = resolveAppLockChatSessionId(characterId);
+        const durationMinutes = Math.max(1, Math.min(360, Number(call.args?.durationMinutes) || 30));
+        const startAtRaw = call.args?.startAt, endAtRaw = call.args?.endAt;
+        if (startAtRaw || endAtRaw) {
+            const hasStart = startAtRaw !== undefined && startAtRaw !== null && String(startAtRaw).trim() !== "";
+            const startAt = hasStart ? parseAppLockTimestamp(startAtRaw) : Date.now();
+            const endAt = parseAppLockTimestamp(endAtRaw);
+            if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) throw new Error("定时锁应用需要有效的开始和结束时间，结束必须晚于开始。");
+            if (endAt <= Date.now()) throw new Error("定时锁的结束时间已经过去。");
+            if (endAt - startAt > 6 * 60 * 60 * 1000) throw new Error("角色应用锁最长 6 小时。");
+            const result = appLockSchedule({
+                id: `role-app-lock-${characterId}-${Date.now()}`, startAt, endAt,
+                targets: JSON.stringify(targets), labels: JSON.stringify(labels),
+                charId: characterId, charName: character?.name || "TA", avatar: character?.avatar || "",
+                style, sessionId,
+            });
+            if (!result.ok) throw new Error(result.reason || "定时锁应用失败");
+            const names = uniqueApps.map(app => app.label).join("、");
+            return { name: call.name, success: true, data: `已预约在 ${new Date(startAt).toLocaleString()} 到 ${new Date(endAt).toLocaleString()} 限制「${names}」。到点由手机原生闹钟启动，即使 Float 没打开也会执行。`, userNotice: `已预约定时锁定：${names}` };
+        }
         const result = appLockStart({
-            target: app.package,
-            label: app.label,
-            charId: characterId,
-            charName: character?.name || "TA",
-            avatar: character?.avatar || "",
-            style: call.args?.style && typeof call.args.style === "object" ? call.args.style : {},
-            durationMinutes: Math.max(1, Math.min(360, Number(call.args?.durationMinutes) || 30)),
-            sessionId: resolveAppLockChatSessionId(characterId),
+            targets, labels, charId: characterId, charName: character?.name || "TA",
+            avatar: character?.avatar || "", style, durationMinutes, sessionId,
         });
         if (!result.ok) throw new Error(result.reason || "锁应用失败");
-        return { name: call.name, success: true, data: `已锁住「${app.label}」，最长 ${Math.max(1, Math.min(360, Number(call.args?.durationMinutes) || 30))} 分钟后自动解除。密码由系统生成；用户可以返回与你的私聊，申请临时通行或询问解锁密码。`, userNotice: `已为「${app.label}」开启使用限制` };
+        const names = uniqueApps.map(app => app.label).join("、");
+        return { name: call.name, success: true, data: `已同时限制「${names}」，最长 ${durationMinutes} 分钟后自动解除。密码由系统生成；用户可以返回与你的私聊，申请临时通行或询问解锁密码。`, userNotice: `已为「${names}」开启使用限制` };
     } catch (error) {
         return { name: call.name, success: false, error: error instanceof Error ? error.message : String(error), continueConversation: false, persistToHistory: false, userNotice: "应用锁操作失败" };
     }
+}
+
+const DUAL_PET_TOOL_ACTIONS: Record<string, PetToolAction> = {
+    "抱抱用户": "hug", "亲亲用户": "kiss", "牵住用户的手": "hand", "松开手": "release", "查看桌宠状态": "status",
+};
+function isDualPetToolName(name: string): boolean {
+    return Object.prototype.hasOwnProperty.call(DUAL_PET_TOOL_ACTIONS, name);
+}
+
+/** 桌宠互动：角色想让桌面上的小人做什么，交给正在运行的桌宠去做。
+ *  小人没动时要让角色知道为什么，它才能自然地接话，而不是假装已经抱到了。 */
+const DUAL_PET_BAND_TEXT: Record<string, string> = { happy: "开心", neutral: "平静", tired: "疲惫", sad: "伤心", angry: "生气" };
+async function executeDualPetTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(DUAL_PET_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return { name: call.name, success: false, error: "桌宠互动能力未启用", continueConversation: false, persistToHistory: false, userNotice: "桌宠互动能力未启用" };
+    }
+    if (!isSupportedChatToolContext(context)) {
+        return { name: call.name, success: false, error: "桌宠互动只能在聊天里使用", continueConversation: false, persistToHistory: false };
+    }
+    const characterId = context.characterId;
+    const action = DUAL_PET_TOOL_ACTIONS[call.name];
+    const line = typeof call.args?.line === "string" ? call.args.line : "";
+    const result = requestPetToolAction({ action, characterId, line });
+    const userName = petUserName(characterId);
+    const status = result.status;
+    const moodNote = `你的心情值现在是 ${status.moodValue}（${DUAL_PET_BAND_TEXT[status.moodBand] ?? status.moodBand}）`;
+    if (!result.ok) {
+        // The pet refusing (switched off, the user angry, another character on
+        // screen) is still an answered call: the reason is what the role learns.
+        return { name: call.name, success: true, data: `${result.reason}${status.enabled ? `${moodNote}。` : ""}`, userNotice: "桌面上的小人没有动" };
+    }
+    const said = result.said ? `你的小人当场说：「${result.said}」` : "";
+    const data = action === "status"
+        ? `桌面上的小人此刻${status.holdingHands ? `正和${userName}牵着手` : "没有牵着手"}；${moodNote}。`
+        : action === "release" ? `你松开了${userName}的手。`
+        : action === "hug" ? `你走过去抱住了${userName}的小人。${said}`
+        : action === "kiss" ? `你凑过去亲了${userName}的小人一下。${said}`
+        : `你牵起了${userName}的手，现在一直牵着。${said}`;
+    // The interaction already wrote its own line into the chat, so a success
+    // adds no "在桌面上亲了你一下" notice on top of it.
+    const userNotice = action === "status" ? "看了一眼桌面上的自己" : undefined;
+    return { name: call.name, success: true, data, userNotice, quiet: action !== "status" };
 }
 
 function isAnonymousQaToolName(name: string): boolean {
@@ -2770,8 +3138,23 @@ async function executeCharacterEconomyTool(call: ToolCall, context?: ToolExecuti
             return { name: call.name, success: true, data: `支出 ¥${amount}（${category}）已记账，余额 ¥${ledger.balance}`, userNotice: `记了一笔支出：${note} · ¥${amount}` };
         }
         if (call.name === "查看亲属卡") {
+            // 选择性查询：角色主动调用才返回卡片与流水明细，不往记忆里塞推送。
             const cards = loadFamilyCards().filter(card => card.issuerId === characterId || card.beneficiaryId === characterId);
-            return { name: call.name, success: true, data: cards.length ? cards.map(card => `${card.id} · ${card.label} · ${card.issuerType === "user" ? "用户给你" : "你给用户"} · 额度 ¥${card.monthlyLimit} · 已用 ¥${card.usedThisPeriod} · ${card.status === "active" ? "生效" : "暂停"}`).join("\n") : "现在没有和你相关的亲属卡", userNotice: cards.length ? "看了看亲属卡" : "没有亲属卡" };
+            if (!cards.length) return { name: call.name, success: true, data: "现在没有和你相关的亲属卡", userNotice: "没有亲属卡" };
+            const rawLimit = Number(call.args?.limit);
+            const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 10;
+            const requestedCardId = String(call.args?.cardId || "").trim();
+            const scoped = requestedCardId ? cards.filter(card => card.id === requestedCardId) : cards;
+            if (requestedCardId && !scoped.length) throw new Error("找不到这张亲属卡，或它和你无关");
+            const lines = scoped.map(card => {
+                const txs = loadFamilyCardTransactions(card.id).slice(0, limit);
+                const cardState = card.claimStatus === "pending" ? "等待接收人确认" : card.claimStatus === "declined" ? "邀请已拒绝" : card.status === "active" ? "生效" : "暂停";
+                const head = `${card.id} · ${card.label} · ${card.issuerType === "user" ? "用户给你" : "你给用户"} · 额度 ¥${card.monthlyLimit} · 已用 ¥${card.usedThisPeriod} · ${cardState}`;
+                if (!txs.length) return head + "\n  （这张卡还没有消费流水）";
+                const body = txs.map(tx => `  ${new Date(tx.at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })} · ${tx.title}${tx.detail ? "：" + tx.detail : ""} · ¥${tx.amount} · 用后已用 ¥${tx.usedAfter}`).join("\n");
+                return head + "\n" + body;
+            }).join("\n");
+            return { name: call.name, success: true, data: lines, userNotice: "看了看亲属卡" };
         }
         if (call.name === "使用亲属卡") {
             const cardId = String(call.args?.cardId || "").trim();
@@ -2786,6 +3169,10 @@ async function executeCharacterEconomyTool(call: ToolCall, context?: ToolExecuti
             return { name: call.name, success: true, data: `已用亲属卡 ${cardId} 消费 ¥${amount}，本月已用 ¥${result.card?.usedThisPeriod}`, userNotice: `用亲属卡付了「${title}」 ¥${amount}` };
         }
         if (call.name === "开亲属卡") {
+            const session = context?.sessionId ? loadChatSessions().find(item => item.id === context.sessionId) : undefined;
+            if (context?.appId !== "chat" || context.sourceEngine !== "chat" || !session || session.isGroup || resolveSessionCharacterId(session) !== characterId) {
+                throw new Error("请在你和用户的私聊中开亲属卡");
+            }
             const label = String(call.args?.label || "").trim();
             const monthlyLimit = Number(call.args?.monthlyLimit);
             if (!label) throw new Error("需要卡名 label");
@@ -2796,11 +3183,29 @@ async function executeCharacterEconomyTool(call: ToolCall, context?: ToolExecuti
                 monthlyLimit,
                 resetDay: Number.isFinite(resetDay) ? resetDay : 1,
             });
+            const character = loadCharacters().find(item => item.id === characterId);
+            pushChatMessage({
+                sessionId: session.id,
+                role: "assistant",
+                senderCharacterId: characterId,
+                senderName: character?.name,
+                content: "我给你开好了一张亲属卡「" + card.label + "」，每月额度 ¥" + card.monthlyLimit + "，现在就可以用了。",
+                mediaType: "family_card",
+                mediaData: {
+                    familyCardId: card.id,
+                    familyCardLabel: card.label,
+                    familyCardMonthlyLimit: card.monthlyLimit,
+                    familyCardIssuerType: "character",
+                    familyCardBeneficiaryType: "user",
+                    familyCardIssuerName: character?.name || "TA",
+                    familyCardClaimStatus: "accepted",
+                },
+            });
             return {
                 name: call.name,
                 success: true,
-                data: `已给用户开亲属卡「${card.label}」，每月额度 ¥${card.monthlyLimit}，卡 id=${card.id}。用户购物时可以选这张卡，消费从你的角色账本扣。`,
-                userNotice: `给你开了一张亲属卡「${card.label}」· 每月 ¥${card.monthlyLimit}`,
+                data: "已开通并把亲属卡「" + card.label + "」发送到当前私聊。每月额度 ¥" + card.monthlyLimit + "，现在用户就可以使用；消费会从你的角色账本扣款。卡 id=" + card.id,
+                userNotice: "给你开了一张亲属卡「" + card.label + "」· 已立即生效",
             };
         }
         if (call.name === "查看共同小金库") {
@@ -3028,15 +3433,17 @@ async function executePhotoWallTool(call: ToolCall, context?: ToolExecutionConte
 }
 
 async function executeMusicControlTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
-    const capability = getInternalCapability(MUSIC_CONTROL_CAPABILITY_ID);
+    const isLocal = isLocalMusicToolName(call.name);
+    const capability = getInternalCapability(isLocal ? LOCAL_MUSIC_CAPABILITY_ID : MUSIC_CONTROL_CAPABILITY_ID);
+    const capabilityLabel = isLocal ? "手机本地音乐" : "网易云音乐";
     if (!capability || !capability.enabled || capability.mode === "off") {
         return {
             name: call.name,
             success: false,
-            error: "网易云音乐能力未启用",
+            error: `${capabilityLabel}能力未启用`,
             continueConversation: false,
             persistToHistory: false,
-            userNotice: "网易云音乐能力未启用",
+            userNotice: `${capabilityLabel}能力未启用`,
         };
     }
 
@@ -3044,10 +3451,10 @@ async function executeMusicControlTool(call: ToolCall, context?: ToolExecutionCo
         return {
             name: call.name,
             success: false,
-            error: "当前场景暂不支持网易云音乐动作",
+            error: `当前场景暂不支持${capabilityLabel}动作`,
             continueConversation: false,
             persistToHistory: false,
-            userNotice: "当前场景暂不支持网易云音乐动作",
+            userNotice: `当前场景暂不支持${capabilityLabel}动作`,
         };
     }
 
@@ -3061,6 +3468,24 @@ async function executeMusicControlTool(call: ToolCall, context?: ToolExecutionCo
                 return await executeMusicPlaylistTracksTool(call.args);
             case "搜索音乐":
                 return await executeMusicSearchTool(call.args);
+            case "搜索本地音乐":
+                return await executeLocalMusicSearchTool(call.args);
+            case "浏览本地音乐":
+                return await executeLocalMusicBrowseTool(call.args);
+            case "随机播放本地音乐":
+                return await executeLocalMusicRandomTool();
+            case "查看本地音乐状态":
+                return executeLocalMusicStatusTool();
+            case "播放本地音乐":
+                return executeLocalMusicPlayTool(call.args);
+            case "暂停本地音乐":
+                return executeLocalMusicPauseTool("pause");
+            case "继续播放本地音乐":
+                return executeLocalMusicPauseTool("resume");
+            case "下一首本地音乐":
+                return executeLocalMusicNextTool();
+            case "用音乐应用播放":
+                return executeLocalMusicAppPlayTool(call.args);
             case "播放音乐":
                 return await executeMusicPlayTool(call.args);
             case "加入播放列表":
@@ -3631,15 +4056,211 @@ async function executeMusicSearchTool(args: Record<string, unknown>): Promise<To
     });
 }
 
-async function executeMusicPlayTool(args: Record<string, unknown>): Promise<ToolResult> {
-    const { result, bridge } = getMusicBridgeResult("播放音乐");
-    if (result || !bridge) return result!;
+// ── 本地音乐工具（壳桥：MediaStore 搜索 + 内置播放器） ─────────────
 
+type ShellLocalTrack = { title: string; artist: string; album: string; path: string; duration: number };
+let lastLocalMusicTracks: ShellLocalTrack[] = [];
+let lastLocalMusicIndex = 0;
+
+function localMusicShellAvailable(): boolean {
+    return typeof window !== "undefined"
+        && Boolean((window as unknown as { AndroidShell?: { listLocalMusic?: unknown } }).AndroidShell?.listLocalMusic);
+}
+
+async function executeLocalMusicSearchTool(args: Record<string, unknown>): Promise<ToolResult> {
+    if (!localMusicShellAvailable()) {
+        return { name: "搜索本地音乐", success: false, error: "手机本地音乐只在安卓壳里可用", continueConversation: false, persistToHistory: false, userNotice: "需要安卓壳环境" };
+    }
+    if (!(await ensureLocalMusicPermission())) {
+        return { name: "搜索本地音乐", success: false, error: "没有获得读取本地音频的权限（系统弹窗被拒绝或超时）", continueConversation: false, persistToHistory: false, userNotice: "需要允许读取本地音频" };
+    }
+    const query = String(args.query ?? args.keyword ?? "").trim();
+    lastLocalMusicTracks = listLocalMusic(query);
+    lastLocalMusicIndex = 0;
+    setLocalMusicQueue(lastLocalMusicTracks);
+    if (!lastLocalMusicTracks.length) {
+        return { name: "搜索本地音乐", success: true, data: `手机里没找到匹配「${query}」的本地音乐。可以用「用音乐应用播放」拉起 QQ 音乐/系统播放器搜索，或换关键词再搜。`, userNotice: "本地没有匹配的歌" };
+    }
+    const lines = lastLocalMusicTracks.map((track, index) => `${index + 1}. ${track.title} · ${track.artist || "未知歌手"}${track.album ? " · " + track.album : ""}`).join("\n");
+    return { name: "搜索本地音乐", success: true, data: `手机里找到 ${lastLocalMusicTracks.length} 首：\n${lines}\n\n用「播放本地音乐」(index 序号) 播放。`, userNotice: `找到 ${lastLocalMusicTracks.length} 首本地音乐` };
+}
+
+function executeLocalMusicStatusTool(): ToolResult {
+    if (!localMusicShellAvailable()) {
+        return { name: "查看本地音乐状态", success: false, error: "手机本地音乐只在安卓壳里可用", continueConversation: false, persistToHistory: false, userNotice: "需要安卓壳环境" };
+    }
+    const state = getLocalMusicState();
+    if (!state?.ok) {
+        return { name: "查看本地音乐状态", success: false, error: state?.error || "当前壳不支持读取播放状态", userNotice: "读取本地播放状态失败" };
+    }
+    if (!state.title) {
+        return { name: "查看本地音乐状态", success: true, data: "当前没有本地音乐在播放。", userNotice: "当前没有本地音乐在播" };
+    }
+    const formatTime = (ms: number) => {
+        const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+        return Math.floor(totalSeconds / 60) + ":" + String(totalSeconds % 60).padStart(2, "0");
+    };
+    const index = lastLocalMusicTracks.findIndex(track => track.path === state.path);
+    const next = index >= 0 ? lastLocalMusicTracks[index + 1] : null;
+    const queueNote = state.total > 0 ? `（队列第 ${Math.max(0, state.index) + 1}/${state.total} 首）` : "";
+    return {
+        name: "查看本地音乐状态",
+        success: true,
+        data: `当前${state.playing ? "正在播放" : "已暂停"}：${state.title} · ${state.artist || "未知歌手"}${queueNote}；进度 ${formatTime(state.position)}/${formatTime(state.duration)}。${next ? "下一首：" + next.title : "已经是队列最后一首"}`,
+        userNotice: state.playing ? `正在播放「${state.title}」` : `「${state.title}」已暂停`,
+    };
+}
+
+async function executeLocalMusicBrowseTool(args: Record<string, unknown>): Promise<ToolResult> {
+    if (!localMusicShellAvailable()) {
+        return { name: "浏览本地音乐", success: false, error: "手机本地音乐只在安卓壳里可用", continueConversation: false, persistToHistory: false, userNotice: "需要安卓壳环境" };
+    }
+    if (!(await ensureLocalMusicPermission())) {
+        return { name: "浏览本地音乐", success: false, error: "没有获得读取本地音频的权限", continueConversation: false, persistToHistory: false, userNotice: "需要允许读取本地音频" };
+    }
+    const NL = String.fromCharCode(10);
+    const query = String(args.query ?? args.keyword ?? "").trim();
+    const random = String(args.mode ?? "").trim().toLowerCase() === "random" || Boolean(args.random);
+    const limit = Math.max(1, Math.min(50, Math.floor(Number(args.limit) || 20)));
+    const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+    const page = listLocalMusicPage(query, limit, offset, random);
+    if (!page.ok) {
+        return { name: "浏览本地音乐", success: false, error: page.error || "本地曲库读取失败", userNotice: "本地曲库读取失败" };
+    }
+    lastLocalMusicTracks = page.tracks;
+    lastLocalMusicIndex = 0;
+    setLocalMusicQueue(lastLocalMusicTracks);
+    if (!page.tracks.length) {
+        const atEnd = offset > 0 && page.total > 0;
+        return {
+            name: "浏览本地音乐",
+            success: true,
+            data: atEnd ? `已经到曲库末尾了，共 ${page.total} 首。` : (query ? `本地没有匹配「${query}」的歌。` : "手机本地曲库是空的。"),
+            userNotice: atEnd ? "已经到曲库末尾" : "本地没有歌",
+        };
+    }
+    const lines = page.tracks.map((track, index) => `${index + 1}. ${track.title} · ${track.artist || "未知歌手"}${track.album ? " · " + track.album : ""}`).join(NL);
+    const range = random ? `随机抽取 ${page.tracks.length} 首` : `第 ${offset + 1}-${offset + page.tracks.length} 首`;
+    const nextHint = !random && offset + page.tracks.length < page.total ? `${NL}继续看下一页：offset=${offset + page.tracks.length}。` : "";
+    return {
+        name: "浏览本地音乐",
+        success: true,
+        data: `本地曲库${query ? `（匹配「${query}」）` : ""}共 ${page.total} 首，${range}：${NL}${lines}${NL}${NL}用「播放本地音乐」(index 序号) 播放或推荐。${nextHint}`,
+        userNotice: `看了 ${page.tracks.length} 首（共 ${page.total} 首）`,
+    };
+}
+
+async function executeLocalMusicRandomTool(): Promise<ToolResult> {
+    if (!localMusicShellAvailable()) {
+        return { name: "随机播放本地音乐", success: false, error: "手机本地音乐只在安卓壳里可用", continueConversation: false, persistToHistory: false, userNotice: "需要安卓壳环境" };
+    }
+    if (!(await ensureLocalMusicPermission())) {
+        return { name: "随机播放本地音乐", success: false, error: "没有获得读取本地音频的权限", continueConversation: false, persistToHistory: false, userNotice: "需要允许读取本地音频" };
+    }
+    const page = listLocalMusicPage("", 10, 0, true);
+    if (!page.ok) return { name: "随机播放本地音乐", success: false, error: page.error || "本地曲库读取失败", userNotice: "本地曲库读取失败" };
+    if (!page.tracks.length) return { name: "随机播放本地音乐", success: true, data: "手机本地曲库是空的。", userNotice: "本地没有歌" };
+    const track = page.tracks[0];
+    const played = playLocalMusic(track.path, track.title, track.artist, track.album);
+    if (!played.ok) return { name: "随机播放本地音乐", success: false, error: played.error || "播放失败", userNotice: "本地播放失败" };
+    lastLocalMusicTracks = page.tracks;
+    lastLocalMusicIndex = 0;
+    setLocalMusicQueue(lastLocalMusicTracks);
+    return {
+        name: "随机播放本地音乐",
+        success: true,
+        data: `从本地曲库随机播放：${track.title} · ${track.artist || "未知歌手"}${track.album ? " · " + track.album : ""}（库内共 ${page.total} 首）`,
+        userNotice: `随机播放「${track.title}」`,
+    };
+}
+
+function executeLocalMusicPlayTool(args: Record<string, unknown>): ToolResult {
+    if (!lastLocalMusicTracks.length) {
+        return { name: "播放本地音乐", success: false, error: "先用「搜索本地音乐」找歌", continueConversation: false, persistToHistory: false, userNotice: "先搜索本地音乐" };
+    }
+    const rawIndex = Number(args.index);
+    const index = Number.isFinite(rawIndex) && rawIndex >= 1 && rawIndex <= lastLocalMusicTracks.length
+        ? Math.floor(rawIndex) - 1
+        : lastLocalMusicIndex;
+    const track = lastLocalMusicTracks[index];
+    if (!track) return { name: "播放本地音乐", success: false, error: "序号超出搜索结果范围" };
+    const played = playLocalMusic(track.path, track.title, track.artist, track.album);
+    if (!played.ok) return { name: "播放本地音乐", success: false, error: played.error || "播放失败", userNotice: "本地播放失败" };
+    lastLocalMusicIndex = index;
+    return { name: "播放本地音乐", success: true, data: `正在播放本地文件「${track.title}」· ${track.artist || "未知歌手"}`, userNotice: `正在播放「${track.title}」` };
+}
+
+function executeLocalMusicPauseTool(mode: "pause" | "resume"): ToolResult {
+    if (!localMusicShellAvailable()) {
+        return { name: mode === "pause" ? "暂停本地音乐" : "继续播放本地音乐", success: false, error: "手机本地音乐只在安卓壳里可用", continueConversation: false, persistToHistory: false, userNotice: "需要安卓壳环境" };
+    }
+    const ok = mode === "pause" ? pauseLocalMusic() : resumeLocalMusic();
+    const label = mode === "pause" ? "已暂停本地音乐" : "已继续播放本地音乐";
+    return { name: mode === "pause" ? "暂停本地音乐" : "继续播放本地音乐", success: true, data: ok ? label : "当前没有本地音乐在播", userNotice: label };
+}
+
+function executeLocalMusicNextTool(): ToolResult {
+    if (!lastLocalMusicTracks.length) {
+        return { name: "下一首本地音乐", success: false, error: "先用「搜索本地音乐」找歌", continueConversation: false, persistToHistory: false, userNotice: "先搜索本地音乐" };
+    }
+    const nextIndex = (lastLocalMusicIndex + 1) % lastLocalMusicTracks.length;
+    const track = lastLocalMusicTracks[nextIndex];
+    const played = playLocalMusic(track.path, track.title, track.artist, track.album);
+    if (!played.ok) return { name: "下一首本地音乐", success: false, error: played.error || "播放失败", userNotice: "本地播放失败" };
+    lastLocalMusicIndex = nextIndex;
+    return { name: "下一首本地音乐", success: true, data: `切到下一首：${track.title} · ${track.artist || "未知歌手"}`, userNotice: `下一首「${track.title}」` };
+}
+
+function executeLocalMusicAppPlayTool(args: Record<string, unknown>): ToolResult {
+    if (!localMusicShellAvailable()) {
+        return { name: "用音乐应用播放", success: false, error: "手机本地音乐只在安卓壳里可用", continueConversation: false, persistToHistory: false, userNotice: "需要安卓壳环境" };
+    }
+    const query = String(args.query ?? args.keyword ?? args.title ?? "").trim();
+    if (!query) return { name: "用音乐应用播放", success: false, error: "缺少 query", userNotice: "缺少歌名" };
+    const search = playFromMusicSearch(query);
+    if (!search.ok) {
+        return { name: "用音乐应用播放", success: false, error: `没有找到能播放「${query}」的音乐应用`, userNotice: "没找到可用的音乐应用" };
+    }
+    const via = search.via === "qq" ? "QQ 音乐" : "系统音乐播放器";
+    return { name: "用音乐应用播放", success: true, data: `已拉起${via}搜索并播放「${query}」`, userNotice: `已用${via}播放「${query}」` };
+}
+
+async function executeMusicPlayTool(args: Record<string, unknown>): Promise<ToolResult> {
     const source = cleanToolString(args.source, 20);
     const songId = args.songId ?? args.song_id ?? args.id;
     const query = cleanToolString(args.query ?? args.keyword ?? args.title, 160);
+    const hasSongId = songId !== undefined && songId !== null && String(songId).trim().length > 0;
 
-    if (songId !== undefined && songId !== null && String(songId).trim()) {
+    // 方案 C：默认先搜手机本地文件，本地没有 → 拉起 QQ 音乐/系统播放器搜索；只有显式 netease 才走网易云。
+    // 必须放在 getMusicBridgeResult 之前：网易云播放器未就绪/未打开时，本地播放与 QQ 音乐仍然可用。
+    if (!hasSongId && query && source.toLowerCase() !== "netease" && localMusicShellAvailable()) {
+        const allowed = await ensureLocalMusicPermission();
+        const localTracks = allowed ? listLocalMusic(query) : [];
+        if (localTracks.length) {
+            const track = localTracks[0];
+            const playedLocal = playLocalMusic(track.path, track.title, track.artist, track.album);
+            if (playedLocal.ok) {
+                lastLocalMusicTracks = localTracks;
+                lastLocalMusicIndex = 0;
+                setLocalMusicQueue(lastLocalMusicTracks);
+                return { name: "播放音乐", success: true, data: `正在播放本地文件「${track.title}」· ${track.artist || "未知歌手"}（本地音乐）`, userNotice: `正在播放「${track.title}」（本地）` };
+            }
+        }
+        const search = playFromMusicSearch(query);
+        if (search.ok) {
+            const via = search.via === "qq" ? "QQ 音乐" : "系统音乐播放器";
+            return { name: "播放音乐", success: true, data: `本地没有「${query}」，已拉起${via}搜索并播放。`, userNotice: `已用${via}播放「${query}」` };
+        }
+        if (source.toLowerCase() === "local" || source.toLowerCase() === "qq") {
+            return { name: "播放音乐", success: false, error: `本地和音乐应用里都没有找到「${query}」`, userNotice: "没找到这首歌" };
+        }
+        // auto 且第三方也拉不起来：走网易云原路
+    }
+
+    const { result, bridge } = getMusicBridgeResult("播放音乐");
+    if (result || !bridge) return result!;
+
+    if (hasSongId) {
         const track = await resolveMusicTrackById(source, songId);
         if (!track) return { name: "播放音乐", success: false, error: "没有找到指定歌曲" };
         const played = await bridge.playTrack(track);
@@ -4483,42 +5104,44 @@ async function executeRestTool(tool: RestToolConfig, args: Record<string, unknow
             else { typedFixed[k] = v; }
         }
         const isBuiltinSearch = tool.id === "builtin_search";
-        const searchProvider = isBuiltinSearch
-            ? (tool.fixedParams?.provider === "tavily" ? "tavily" : "deepseek")
-            : "";
+        const searchProvider: SearchProviderId = isBuiltinSearch
+            ? normalizeSearchProvider(tool.fixedParams?.provider)
+            : "deepseek";
+        const searchMeta = searchProviderMeta(searchProvider);
         const searchApiKey = isBuiltinSearch ? String(tool.fixedParams?.api_key || "").trim() : "";
-        if (isBuiltinSearch && !searchApiKey) {
-            return { name: tool.name, success: false, error: searchProvider === "deepseek"
-                ? "请先在工具箱 → 搜索中填写 DeepSeek API Key。"
-                : "请先在工具箱 → 搜索中填写 Tavily API Key。" };
+        const searchBaseUrl = isBuiltinSearch ? String(tool.fixedParams?.base_url || "").trim() : "";
+        if (isBuiltinSearch && !searchMeta.keyOptional && !searchApiKey) {
+            return { name: tool.name, success: false, error: "请先在工具箱 → 搜索中填写 " + searchMeta.keyLabel + "。" };
+        }
+        if (isBuiltinSearch && searchMeta.needsBaseUrl && !searchBaseUrl) {
+            return { name: tool.name, success: false, error: "请先在工具箱 → 搜索中填写 SearXNG 的 Base URL。" };
         }
         const searchQuery = typeof args.query === "string" ? args.query.trim() : "";
         if (isBuiltinSearch && !searchQuery) {
             return { name: tool.name, success: false, error: "搜索关键词不能为空。" };
         }
-        const requestMethod: "GET" | "POST" = isBuiltinSearch ? "POST" : tool.method;
+        let requestMethod: "GET" | "POST" = isBuiltinSearch ? "POST" : tool.method;
         const mergedArgs = { ...args, ...typedFixed };
         const consumedKeys = new Set<string>();
         const headers: Record<string, string> = renderRestHeaders({ ...tool.headers }, mergedArgs, consumedKeys);
 
         let url = isBuiltinSearch
-            ? (searchProvider === "tavily" ? "https://api.tavily.com/search" : "https://api.deepseek.com/v1/tools/search")
+            ? ""
             : renderTemplateString(tool.endpoint, mergedArgs, consumedKeys, { encodeForUrl: true });
         let body: unknown = undefined;
 
         if (isBuiltinSearch) {
-            if (searchProvider === "deepseek") {
-                headers.Authorization = `Bearer ${searchApiKey}`;
-                body = { query: searchQuery.slice(0, 128), count: 5, need_content: true };
-            } else {
-                body = {
-                    api_key: searchApiKey,
-                    query: searchQuery,
-                    search_depth: "basic",
-                    max_results: 5,
-                    include_answer: false,
-                };
-            }
+            const request = buildSearchRequest({
+                provider: searchProvider,
+                apiKey: searchApiKey,
+                query: searchQuery,
+                count: 5,
+                baseUrl: searchBaseUrl,
+            });
+            url = request.url;
+            requestMethod = request.method;
+            body = request.body;
+            Object.assign(headers, request.headers);
         } else if (requestMethod === "GET") {
             const params = new URLSearchParams();
             for (const [k, v] of Object.entries(mergedArgs)) {
@@ -4657,27 +5280,12 @@ async function executeRestTool(tool: RestToolConfig, args: Record<string, unknow
             };
         }
 
-        if (isBuiltinSearch && searchProvider === "deepseek") {
-            try {
-                const payload = JSON.parse(resText) as { results?: Array<{
-                    title?: string; url?: string; snippet?: string; summary?: string; content?: string; date?: string; site_name?: string;
-                }> };
-                const results = Array.isArray(payload.results) ? payload.results.slice(0, 5) : [];
-                resText = results.length
-                    ? results.map((item, index) => {
-                        const summary = String(item.summary || item.snippet || item.content || "").trim().slice(0, 420);
-                        return [
-                            `[${index + 1}] ${item.title || "搜索结果"}`,
-                            item.site_name ? `来源：${item.site_name}` : "",
-                            item.date ? `发布时间：${item.date}` : "",
-                            item.url ? `链接：${item.url}` : "",
-                            summary ? `摘要：${summary}` : "",
-                        ].filter(Boolean).join("\\n");
-                    }).join("\\n\\n")
-                    : "DeepSeek 搜索没有返回匹配结果。";
-            } catch {
-                // Keep the upstream response intact so the normal error/result path can explain it.
+        if (isBuiltinSearch) {
+            const parsed = parseSearchResponse(searchProvider, resText);
+            if (parsed.error) {
+                return { name: tool.name, success: false, error: parsed.error };
             }
+            resText = formatSearchResults(searchProvider, parsed.results);
         }
 
         const { text: processed, attachments } = await replaceBase64WithRefs(resText, signal);

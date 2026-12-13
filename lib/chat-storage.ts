@@ -11,7 +11,7 @@ import { resolveUserIdentity } from "./settings-storage";
 import { loadCharacters, saveCharacters } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { emitChatPluginEvent, runChatPluginTransformSync } from "./chat-plugin-hooks";
-import { parseAIResponse } from "./rich-message-parser";
+import { extractPetBubble, parseAIResponse } from "./rich-message-parser";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply } from "./chat-avatar-intent";
 import { appendLifeTimelineEntry, loadVirtualLifeState, saveVirtualLifeState } from "./life/life-storage";
@@ -151,6 +151,7 @@ export type ChatMessage = {
         | "xiaohongshu_note_share"
         | "gift"
         | "contact_card"
+        | "family_card"
         | "app_card"
         | "tool_notice"
         | "tool_call"
@@ -188,6 +189,13 @@ export type ChatMessage = {
         pokeSender?: string;      // 拍一拍发起人名字
         pokeTarget?: string;      // 拍一拍目标名字
         contactCardName?: string; // 名片被推荐人名字（渲染时按推荐人同世界实时解析，未建档也可成卡）
+        familyCardId?: string;
+        familyCardLabel?: string;
+        familyCardMonthlyLimit?: number;
+        familyCardIssuerType?: "user" | "character";
+        familyCardBeneficiaryType?: "user" | "character";
+        familyCardIssuerName?: string;
+        familyCardClaimStatus?: "pending" | "accepted" | "declined";
         senderName?: string;      // 转账发起人显示名（群聊）
         recipientId?: string;     // 转账收款人角色 ID
         recipientName?: string;   // 转账收款人显示名
@@ -196,6 +204,7 @@ export type ChatMessage = {
         walletTransactionId?: string; // 发送红包/转账时扣款流水
         walletRefundTransactionId?: string; // 被拒收/退回时退款流水
         walletDepositTransactionId?: string; // 领取红包/转账时入账流水
+        characterLedgerTransactionId?: string; // 角色发起转账/红包时角色账本扣款流水
         shoppingGiftId?: string; // 购物订单中的可送礼物实例 ID
         giftOrderId?: string;    // 礼物来源订单 ID
         giftItemId?: string;     // 礼物来源商品 ID
@@ -332,11 +341,15 @@ export type ChatMessage = {
         shortTermMemoryEvent?: boolean;
         /** 短期时间线事件的来源标识，用于区分匿名提问箱等独立事件。 */
         shortTermMemorySource?: "anonymous_qa" | string;
+        /** 桌宠互动留痕：动作与合并后的次数；连着做同一个动作时并入同一条。 */
+        petEvent?: { event: string; count: number };
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
     statusRegionMode?: "custom"; // 该消息生成时会话处于自定义状态栏模式（缺省=原生渲染）
     innerMonologue?: string; // AI inner monologue content from [内心] tags
+    /** 角色在同一条回复里给出的桌面短气泡（来自 [气泡] 标签）；只给桌宠显示，不渲染进聊天。 */
+    petBubble?: string;
     reasoningText?: string; // 模型思维链（reasoning/CoT）内容，挂在回复批次的第一条气泡上
     stateValues?: StateValue[]; // parsed character state values from inner monologue
     // 本轮回复实际输出的状态值（未合并历史）。undefined = 旧数据（渲染时回退到 stateValues）；
@@ -1650,6 +1663,23 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     const pluginResult = runChatPluginTransformSync("message.beforePersist", { message: newMsg });
     if (pluginResult.message && typeof pluginResult.message === "object" && pluginResult.message.id === newMsg.id) {
         newMsg = pluginResult.message;
+    }
+
+    // [气泡] 是角色同一条回复里的桌面短台词：从正文剥掉，只交给桌宠显示。
+    // 兼容所有落库路径（聊天室前台、后台追问、推送回端、语音/视频通话等）；
+    // 同一回复批次只挂一条，避免多段消息把同一句气泡重复弹出。
+    if (newMsg.role === "assistant") {
+        const fromContent = newMsg.content ? extractPetBubble(newMsg.content) : null;
+        if (fromContent && fromContent.cleaned !== newMsg.content) newMsg.content = fromContent.cleaned;
+        const bubble = fromContent?.bubble
+            || (newMsg.rawResponseText ? extractPetBubble(newMsg.rawResponseText).bubble : undefined);
+        if (bubble && !newMsg.petBubble) {
+            const batch = newMsg.responseBatchId;
+            const batchAlreadyHasBubble = !!batch && _messagesCache.some(item =>
+                item.sessionId === newMsg.sessionId && item.responseBatchId === batch && !!item.petBubble
+            );
+            if (!batchAlreadyHasBubble) newMsg.petBubble = bubble;
+        }
     }
 
     // 仿真拉黑（私聊）：用户把角色拉黑后，角色发出去的消息会被用户拒收——
