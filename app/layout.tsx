@@ -50,6 +50,7 @@ export default function RootLayout({
       </head>
       <body>
         <NarrowViewportFlag />
+        <NetlifyBadgeKiller />
         <PWAManifestInjector />
         <PWARegistrar />
         <DeviceCompatibilityBootstrap />
