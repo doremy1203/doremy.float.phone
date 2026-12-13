@@ -178,6 +178,7 @@ export default function MusicFloat({ hidden }: { hidden?: boolean }) {
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerCancel}
         >
+            <button type="button" className="music-float-dismiss" aria-label="关闭音乐悬浮球" title="关闭悬浮球" onClick={(e) => { e.stopPropagation(); dismissFloat(); }}>×</button>
             <div className="music-float-inner">
                 {/* Cover art */}
                 <div className="music-float-cover-wrap" {...(player.isPlaying ? { "data-playing": "" } : {})}>

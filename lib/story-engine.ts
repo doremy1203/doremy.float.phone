@@ -57,10 +57,16 @@ export type StoryGenerationOptions = {
 function selectStoryPresetPrompts(preset: PresetConfig | null, selectedIds?: string[]): PresetConfig | null {
   if (!preset || selectedIds === undefined) return preset;
   const allowed = new Set(selectedIds);
+  // 条目最终是否生效以 prompt_order 为准（见 llm-prompt-assembler 的 isPromptEnabled），
+  // 所以勾选结果要同时写到条目和顺序表，只改条目的 enabled 不会生效。
+  const isTicked = (identifier: string, enabled: boolean) => enabled && allowed.has(identifier);
   return {
     ...preset,
-    prompts: preset.prompts.map((prompt) => prompt.marker ? prompt : { ...prompt, enabled: prompt.enabled && allowed.has(prompt.identifier) }),
-    prompt_order: preset.prompt_order,
+    prompts: preset.prompts.map((prompt) => prompt.marker ? prompt : { ...prompt, enabled: isTicked(prompt.identifier, prompt.enabled) }),
+    prompt_order: (preset.prompt_order || []).map((entry) => {
+      const prompt = preset.prompts.find((item) => item.identifier === entry.identifier);
+      return prompt && !prompt.marker ? { ...entry, enabled: isTicked(entry.identifier, entry.enabled) } : entry;
+    }),
   };
 }
 
@@ -363,6 +369,9 @@ async function buildStoryPromptMessages(
     regexes,
     userIdentity,
     appId: "story",
+    // 本分线自己的聊天记录始终带上，不取决于预设里有没有开「短期记忆」标记。
+    // 各记忆开关只管要不要读别的来源（公共短期记忆、长期 / 核心记忆、其他分线）。
+    alwaysInjectHistory: true,
     scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(now)),
     currentSchedule: getCurrentCalendarScheduleForPrompt("character", characterId, now),
     coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",

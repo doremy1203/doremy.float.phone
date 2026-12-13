@@ -169,6 +169,10 @@ export function configureBackgroundPerception(config: {
   usageStatsEnabled: boolean;
   usageSignalMinutes: number;
   usageOverrides: Array<{ pattern: string; minutes: number }>;
+  batteryEnabled: boolean;
+  networkEnabled: boolean;
+  batteryLowPercent: number;
+  batteryStepPercent: number;
   ruleFilters: Array<{ matchType: string; payloadFilter?: string }>;
   targetPackage?: string;
   targetFilter?: string;

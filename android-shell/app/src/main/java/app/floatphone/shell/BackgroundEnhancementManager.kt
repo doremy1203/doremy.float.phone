@@ -188,6 +188,40 @@ object BackgroundEnhancementManager {
         true
     }.getOrDefault(false)
 
+    /** Re-arm wall-clock alarms after clock/timezone changes without changing foreground state. */
+    fun rescheduleAfterClockChange(context: Context) {
+        synchronized(lock) {
+            val tasks = readTasks(context)
+            val now = System.currentTimeMillis()
+            val foreground = hostForeground || prefs(context).getBoolean(KEY_FOREGROUND, true)
+            for (i in 0 until tasks.length()) {
+                val task = tasks.optJSONObject(i) ?: continue
+                if (task.optBoolean("fired")) continue
+                val id = task.optString("id")
+                cancelAlarm(context, id)
+                if (task.optBoolean("backgroundOnly")) {
+                    if (foreground || mode(context) != MODE_ENHANCED) {
+                        task.put("dueAt", 0L)
+                        continue
+                    }
+                    // A running background countdown already has an absolute dueAt.
+                    // Reusing the original remainingMs would extend the countdown by
+                    // the elapsed time after a clock change.
+                    val existingDue = task.optLong("dueAt", 0L)
+                    val due = if (existingDue > 0L) existingDue.coerceAtLeast(now)
+                    else now + task.optLong("remainingMs", 0L).coerceAtLeast(0L)
+                    task.put("dueAt", due)
+                    scheduleAlarm(context, id, due)
+                } else if (mode(context) == MODE_ENHANCED) {
+                    val due = task.optLong("dueAt", now).coerceAtLeast(now)
+                    task.put("dueAt", due)
+                    scheduleAlarm(context, id, due)
+                }
+            }
+            writeTasks(context, tasks)
+        }
+    }
+
     /** Re-arm persisted tasks after BOOT_COMPLETED. Background intervals restart from boot. */
     fun restore(context: Context) {
         hostForeground = false

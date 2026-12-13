@@ -262,7 +262,7 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
         {
           "id": "invite-sleep",
           "name": "邀我一起睡",
-          "description": "主动邀请用户一起睡（小憩/午睡/长睡眠）。会写进 APP 的邀请记录并给他发一条通知；他打开 APP 就能一键躺下，你会说一句哄他入睡的话。",
+          "description": "主动邀请用户一起睡（小憩/午睡/长睡眠），可选指定开始时间（HH:MM，今天已过则排到明天）。会写进邀请记录并通知他；他答应后：没带时间一键躺下，带了时间到点自动开始（需 APP 在线）。",
           "parameterSchema": {
             "type": "object",
             "properties": {
@@ -277,6 +277,10 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
               "note": {
                 "type": "string",
                 "description": "你想对他说的一句话"
+              },
+              "time": {
+                "type": "string",
+                "description": "可选开始时间 HH:MM（24 小时制）；今天已过则排到明天。带上后用户答应即预约，到点自动开始（需 APP 在线）"
               }
             }
           },
@@ -469,21 +473,30 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
       {
         "id": "invite-sleep",
         "name": "邀我一起睡",
-        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠）。会写进 APP 的邀请记录并给他发一条通知；他打开 APP 就能一键躺下，你会说一句哄他入睡的话。",
+        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠），可选指定开始时间（HH:MM，今天已过则排到明天）。会写进邀请记录并通知他；他答应后：没带时间一键躺下，带了时间到点自动开始（需 APP 在线）。",
         "parameterSchema": {
           "type": "object",
           "properties": {
             "mode": {
               "type": "string",
-              "description": "小憩 / 午睡 / 长睡眠，默认午睡"
+              "enum": [
+                "小憩",
+                "午睡",
+                "长睡眠"
+              ],
+              "description": "睡法"
             },
             "minutes": {
               "type": "number",
-              "description": "计划睡多久（分钟），0 表示不定时"
+              "description": "时长分钟数，默认 30"
             },
             "note": {
               "type": "string",
-              "description": "你想对他说的一句话"
+              "description": "想说的话（可选）"
+            },
+            "time": {
+              "type": "string",
+              "description": "可选开始时间 HH:MM；今天已过自动排到明天。带了时间他答应后到点自动开始"
             }
           }
         },
@@ -869,21 +882,30 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
       {
         "id": "invite-sleep",
         "name": "邀我一起睡",
-        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠）。会写进 APP 的邀请记录并给他发一条通知；他打开 APP 就能一键躺下，你会说一句哄他入睡的话。",
+        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠），可选指定开始时间（HH:MM，今天已过则排到明天）。会写进邀请记录并通知他；他答应后：没带时间一键躺下，带了时间到点自动开始（需 APP 在线）。",
         "parameterSchema": {
           "type": "object",
           "properties": {
             "mode": {
               "type": "string",
-              "description": "小憩 / 午睡 / 长睡眠，默认午睡"
+              "enum": [
+                "小憩",
+                "午睡",
+                "长睡眠"
+              ],
+              "description": "睡法"
             },
             "minutes": {
               "type": "number",
-              "description": "计划睡多久（分钟），0 表示不定时"
+              "description": "时长分钟数，默认 30"
             },
             "note": {
               "type": "string",
-              "description": "你想对他说的一句话"
+              "description": "想说的话（可选）"
+            },
+            "time": {
+              "type": "string",
+              "description": "可选开始时间 HH:MM；今天已过自动排到明天。带了时间他答应后到点自动开始"
             }
           }
         },

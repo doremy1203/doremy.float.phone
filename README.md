@@ -1,6 +1,6 @@
 # Float Phone｜AI 虚拟互动手机
 
-Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互动应用，并包含独立的 Android WebView Shell。仓库在聊天与角色互动框架上扩展了生活系统、照片墙、一起看、媒体档案室、现实桥和多种设备侧能力。
+Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互动应用，并包含独立的 Android WebView Shell。除聊天与角色互动外，仓库还包含生活系统、照片墙、一起看、媒体档案室、角色音乐工作室、钱包/收支与亲属卡等应用内功能，以及 Android 原生桥接能力。各模块成熟度不同，具体实现和限制以本 README 与专项文档为准。
 
 > **重要：代码存在不等于服务已部署，也不等于功能已在所有设备验证。** 本项目的实际能力取决于网页部署、用户配置的模型服务、个人云服务、APK 版本、系统权限和设备环境。本文只陈述能够从当前仓库代码与配置定位的信息；无法由代码证明的运行状态会明确标为需自行验证。
 
@@ -20,7 +20,7 @@ Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互�
 | 了解隐私、数据发送和权限 | [隐私与权限说明](./docs/隐私与权限说明.md) |
 | 了解生活系统云端日程 | [云端生活日程说明](./docs/cloud-life-scheduler.md) |
 | 部署个人推送/生活日程云 | [个人云 SQL 与部署说明](./docs/personal-push-supabase.sql)（仅部署到专用个人 Supabase 项目） |
-| 了解本仓库相对指定代码基线的差异 | [代码差异台账](./docs/fork-changes-overview.md) |
+| 了解主要功能实现与限制 | [功能实现台账](./docs/feature-implementation-overview.md) |
 | 角色 ID 规范 | [角色 ID 契约](./docs/character-id-contract.md) |
 
 ## 功能概览与边界
@@ -33,6 +33,9 @@ Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互�
 | 一起看 | `components/watch-together-app.tsx`、`lib/watch-resolver.ts`、`app/api/watch-resolver/*` | 包含链接处理、播放入口、观看记录、讨论和视频理解相关代码；第三方平台受登录态、风控、地区、DRM 和接口变化限制，不保证所有链接可解析 |
 | 视频处理工具 | `tools/video-resolver`、`tools/video-transcriber`、`tools/cloudflare-video-transcriber` | 属于可选工具/服务，不等于网页部署后自动具备本地解析或转写能力 |
 | 媒体档案室 | `components/archive-room-app.tsx` | 管理媒体缓存和引用；清理前需确认引用关系。缓存不等于备份 |
+| 角色音乐工作室 | `components/music/music-studio.tsx`、`lib/music-studio-*` | 包含触屏演奏、录制回放、多轨编曲、角色单乐器独奏，以及依赖海绵非官方接口的翻唱/原创歌曲生成；乐器音色并非全套真实采样，接口和账号流程需自行配置并实测，见[专项说明](./docs/music-studio.md) |
+| 钱包、亲属卡与关系收支 | `components/wallet-app.tsx`、`components/chat/wallet-panel.tsx`、`lib/economy/*`、`lib/wallet-*` | 包含应用内钱包、角色账本、联合资金与亲属卡额度/消费记录；属于模拟账务，不是银行账户或真实支付服务 |
+| 双人桌宠 | `components/dual-pet/*`、`lib/dual-pet-*.ts`、Android `DualPetOverlayService.kt` | 包含角色外观配置、心情/互动与悬浮层代码；网页和 Android 原生悬浮层依赖不同权限与运行条件，不能据代码存在保证后台常驻 |
 | 现实桥与设备联动 | `components/reality-bridge-app.tsx`、`lib/reality-bridge/*`、Android 原生桥 | 具体动作受平台 API、权限、设备能力和外部服务限制；桥接接口存在不代表每项动作已实机验收 |
 | Android Shell | `android-shell/app/src/main` | WebView 壳及原生通知、回复、通话、小组件、截屏、设备感知/动作等入口；需安装对应 APK 并按设备逐项验收 |
 
@@ -56,7 +59,7 @@ Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互�
 ```bash
 git clone https://github.com/doremy1203/doremy.float.phone.git
 cd doremy.float.phone
-npm install
+npm ci
 cp .env.example .env.local
 npm run dev
 ```
@@ -75,11 +78,15 @@ npm run dev
 | `npm run test:photo-wall` | 运行照片墙相关脚本测试 |
 | `npm run test:character-id` | 运行角色 ID 集成测试 |
 | `npm run test:widget-output` | 运行桌面小组件输出测试 |
+| `npm run test:economy` | 运行联合资金、角色收入与钱包记账脚本测试 |
+| `npm run test:anonymous` | 运行匿名提问相关脚本测试 |
+| `npm run test:tool-names` | 运行原生工具名解析测试 |
+| `npm run test:playful-app-lock` | 运行应用限制/锁定相关脚本测试 |
 | `npm run check:sdk` | 检查自定义应用 SDK 一致性 |
 | `npm run check:weixin` | 检查微信助手提示词等价性 |
 | `npm run check:push` | 检查个人推送构建产物 |
 
-这些脚本只覆盖各自编写的检查范围。脚本存在不代表最近已执行；测试通过也不代表第三方服务、生产云环境或所有 Android 机型端到端通过。
+这些脚本只覆盖各自编写的检查范围。脚本存在不代表最近已执行；测试通过也不代表第三方服务、生产云环境或所有 Android 机型端到端通过。当前仓库没有一个命令能替代全量端到端验收；音乐工作室、海绵接口、现实桥和后台通知尤其需要在实际账号、个人云项目与目标手机上分别验证。
 
 ## 部署边界
 

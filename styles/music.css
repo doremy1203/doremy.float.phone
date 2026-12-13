@@ -732,8 +732,8 @@
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    width: 90px;
-    height: 90px;
+    width: 148px;
+    height: 148px;
     border-radius: 50%;
     overflow: hidden;
     background: var(--c-music-surface);
@@ -1081,9 +1081,9 @@
     animation: music-float-in 0.5s var(--ease-out);
 
     /* Layout */
-    width: 72px;
-    height: 72px;
-    border-radius: 36px;
+    width: 56px;
+    height: 56px;
+    border-radius: 28px;
     overflow: hidden;
 
     /* Glassmorphism Aesthetics */
@@ -1105,31 +1105,31 @@
 }
 
 .music-float[data-expanded] {
-    width: 260px;
-    height: 84px;
-    border-radius: 24px;
+    width: 228px;
+    height: 72px;
+    border-radius: 22px;
 }
 
 .music-float-inner {
     display: flex;
     align-items: center;
-    width: 260px;
+    width: 228px;
     height: 100%;
     padding: 0 12px;
     box-sizing: border-box;
-    /* Center 56px cover in 72px outer (content area 70px after 1px border): (70-56)/2 = 7px */
-    padding-left: 7px;
+    /* Center the compact 42px record label inside the 56px floating disc. */
+    padding-left: 6px;
     transition: padding 0.3s;
 }
 
 .music-float[data-expanded] .music-float-inner {
-    padding-left: 12px;
+    padding-left: 10px;
 }
 
 /* ── Cover Art inside float (Mini Vinyl) ── */
 .music-float-cover-wrap {
-    width: 56px;
-    height: 56px;
+    width: 42px;
+    height: 42px;
     border-radius: 50%;
     flex-shrink: 0;
     position: relative;
@@ -1171,8 +1171,8 @@
 }
 
 .music-float-vinyl-center {
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
     overflow: hidden;
     background: var(--c-music-surface);
@@ -1196,7 +1196,7 @@
 
 /* ── Info Area ── */
 .music-float-info {
-    margin: 0 12px;
+    margin: 0 8px;
     display: flex;
     flex-direction: column;
     justify-content: center;
@@ -1236,9 +1236,17 @@
 }
 
 .music-float-btn {
-    width: 28px;
-    height: 28px;
+    width: 24px;
+    height: 24px;
 }
+.music-float-dismiss {
+    position: absolute; z-index: 5; top: 2px; right: 2px;
+    width: 19px; height: 19px; display: grid; place-items: center;
+    padding: 0 0 2px; border: 1px solid rgba(255,255,255,.48); border-radius: 50%;
+    background: rgba(30,24,38,.72); color: #fff; font: 16px/1 sans-serif;
+    cursor: pointer; box-shadow: 0 1px 5px rgba(0,0,0,.18);
+}
+.music-float[data-expanded] .music-float-dismiss { top: 4px; right: 4px; width: 20px; height: 20px; }
 
 .music-float-btn:active {
     background: var(--c-music-accent-dim);

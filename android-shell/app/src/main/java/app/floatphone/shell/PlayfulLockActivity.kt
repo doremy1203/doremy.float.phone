@@ -55,6 +55,23 @@ class PlayfulLockActivity : Activity() {
         updateCountdown()
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent == null) return
+        setIntent(intent)
+        // 锁页用了 SINGLE_TOP：从星布谷地切到小红书时不会重新 onCreate，
+        // 必须在 onNewIntent 里用新的 label/target 重建界面，否则会一直显示上一个应用名。
+        prefs = getSharedPreferences("playful_app_lock_v1", MODE_PRIVATE)
+        val label = intent.getStringExtra(EXTRA_LABEL) ?: prefs.getString("label", "") ?: "这个应用"
+        val charName = intent.getStringExtra(EXTRA_CHAR_NAME) ?: prefs.getString("charName", "") ?: "TA"
+        expiresAt = intent.getLongExtra(EXTRA_EXPIRES_AT, prefs.getLong("expiresAt", 0L))
+        styleObj = runCatching {
+            JSONObject(intent.getStringExtra(EXTRA_STYLE) ?: prefs.getString("style", "{}") ?: "{}")
+        }.getOrElse { JSONObject() }
+        buildUi(label, charName)
+        updateCountdown()
+    }
+
     private fun buildUi(label: String, charName: String) {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -122,6 +139,23 @@ class PlayfulLockActivity : Activity() {
             text = label; setTextColor(Color.WHITE); textSize = 20f; typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(3))
         })
+        val allLabels = runCatching {
+            val obj = JSONObject(prefs.getString("labels", "{}") ?: "{}")
+            val labels = mutableListOf<String>()
+            val iterator = obj.keys()
+            while (iterator.hasNext()) {
+                val value = obj.optString(iterator.next()).trim()
+                if (value.isNotEmpty() && !labels.contains(value)) labels.add(value)
+            }
+            labels
+        }.getOrDefault(emptyList())
+        if (allLabels.size > 1) {
+            appCard.addView(TextView(this).apply {
+                text = "同时限制：" + allLabels.joinToString("、")
+                setTextColor(0xFFB7C0D3.toInt()); textSize = 12f; gravity = Gravity.CENTER
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        }
         expiryText = TextView(this).apply { setTextColor(0xFFC9B9FF.toInt()); textSize = 12f; gravity = Gravity.CENTER }
         appCard.addView(expiryText)
         root.addView(appCard, matchWrap().apply { bottomMargin = dp(18) })

@@ -4,9 +4,10 @@
  * Parse order:
  *   1. parseStateValues() → extract [好感度:72] etc.
  *   2. Extract [状态栏]...[/状态栏] display-only status panel
- *   3. Extract [内心]...[/内心] inner monologue
- *   4. split(/\n\n+/) → split by double newlines
- *   5. Parse each segment for rich-media markers (direct matching, no placeholders)
+ *   3. Extract [气泡]...[/气泡] desktop-pet bubble (never chat body text)
+ *   4. Extract [内心]...[/内心] inner monologue
+ *   5. split(/\n\n+/) → split by double newlines
+ *   6. Parse each segment for rich-media markers (direct matching, no placeholders)
  */
 
 import type { ChatMessage } from "./chat-storage";
@@ -38,6 +39,8 @@ export interface ParsedAIResponse {
     freshStateValues: StateValue[];
     statusPanel: string;
     innerMonologue: string;
+    /** 角色在同一条回复里给出的桌面短气泡；只给桌宠显示，不进入聊天正文。 */
+    petBubble?: string;
     /** 角色在回复中主动设置的“TA 给用户的备注”；控制标记本身不展示。 */
     characterRemarkForUser?: string;
 }
@@ -558,7 +561,29 @@ function findCustomAppRichCandidate(segment: string): RichPatternCandidate | nul
 
 // ── Structured hidden block extraction ───────────────────
 
-function extractBracketBlock(text: string, tag: string): { cleaned: string; content: string } {
+/** 这些块级标签互为边界：一个没闭合时，撞上下一个标签就该停。 */
+const BRACKET_BLOCK_BOUNDARY = /\[\s*\/?\s*(?:状态栏|气泡|内心)\s*\]/;
+
+/**
+ * 模型偶尔只写开标签、不写闭标签（实报：`[气泡]短句` 直接接正文）。
+ * 这里给出内容该在哪结束，避免把后半段聊天正文一起吞进隐藏块。
+ *
+ *  · 气泡按契约只有一句：停在换行或下一个块标签。
+ *  · 状态栏/内心是独立段落：先停在空行，再退到下一个块标签。
+ */
+function findUnclosedBlockEnd(rest: string, tag: string): number {
+    const boundaries = tag === "气泡"
+        ? [rest.search(/\r?\n/), rest.search(BRACKET_BLOCK_BOUNDARY)]
+        : [rest.search(/\n\s*\n/), rest.search(BRACKET_BLOCK_BOUNDARY)];
+    const valid = boundaries.filter(index => index >= 0);
+    return valid.length > 0 ? Math.min(...valid) : rest.length;
+}
+
+function extractBracketBlock(
+    text: string,
+    tag: string,
+    allowUnclosed = false,
+): { cleaned: string; content: string } {
     let content = "";
     let cleaned = text;
     const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -571,9 +596,40 @@ function extractBracketBlock(text: string, tag: string): { cleaned: string; cont
         if (content) content += "\n\n";
         content += block;
     }
-    cleaned = cleaned.replace(rx, "").trim();
+    cleaned = cleaned.replace(rx, "");
+
+    // 闭合标签常有整对缺失的情况（用户实报：只输出 [状态栏][气泡]，不输出
+    // [/状态栏][/气泡]）。配对提取完之后，再兜底处理剩下的孤立开标签。
+    if (allowUnclosed) {
+        const openRx = new RegExp(`\\[${escapedTag}\\]`);
+        while (true) {
+            const open = openRx.exec(cleaned);
+            if (!open || open.index === undefined) break;
+            const start = open.index;
+            const contentStart = start + open[0].length;
+            const rest = cleaned.slice(contentStart);
+            const end = findUnclosedBlockEnd(rest, tag);
+            const block = rest.slice(0, end).trim();
+            if (block) {
+                if (content) content += "\n\n";
+                content += block;
+            }
+            cleaned = `${cleaned.slice(0, start)}\n${cleaned.slice(contentStart + end)}`;
+        }
+    }
+    cleaned = cleaned.trim();
 
     return { cleaned, content };
+}
+
+/**
+ * 提取角色在同一条回复里附带的桌面短气泡。
+ * 标签本身不进入聊天正文；气泡只给桌面上的角色小人显示。
+ */
+export function extractPetBubble(text: string): { cleaned: string; bubble?: string } {
+    const { cleaned, content } = extractBracketBlock(String(text || ""), "气泡", true);
+    const bubble = content.replace(/\s+/g, " ").trim().slice(0, 120);
+    return { cleaned, bubble: bubble || undefined };
 }
 
 type MeetingInviteExtraction = {
@@ -672,6 +728,12 @@ function parseSegment(segment: string, parts: ParsedMessagePart[]) {
 // ── Main parser ──────────────────────────────────────────
 
 export function parseAIResponse(rawText: string, previousState: StateValue[]): ParsedAIResponse {
+    // 有些模型会自作主张把整段回复包进 <assistant_message>…</assistant_message>。
+    // 这层壳不是内容：不剥掉就会变成只有标签的空气泡（用户实报）。
+    rawText = String(rawText || "")
+        .replace(/<\/?assistant_message\b[^>]*>/gi, "")
+        .replace(/<\/?assistant-message\b[^>]*>/gi, "")
+        .trim();
     const acceptedAvatarRecommendation = /[\[【]\s*接受头像推荐\s*[\]】]/.test(rawText);
     const declinedAvatarRecommendation = /[\[【]\s*拒绝头像推荐\s*[\]】]/.test(rawText);
     const characterRemarkMatch = rawText.match(/[\[【]\s*(?:给用户备注|给你备注|用户备注)\s*[：:]\s*([^\]】\n]{1,40})\s*[\]】]/);
@@ -723,9 +785,11 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     if (!actionCleaned && declinedAvatarRecommendation) actionCleaned = "我想继续使用现在的头像。";
     if (!actionCleaned && characterRemarkForUser) actionCleaned = `以后我给你的备注就是“${characterRemarkForUser}”。`;
 
-    // 2. Extract display-only status panel, then inner monologue
-    const status = extractBracketBlock(actionCleaned, "状态栏");
-    const mono = extractBracketBlock(status.cleaned, "内心");
+    // 2. Extract display-only status panel, the pet bubble, then inner monologue.
+    // The bubble is a display target for the desktop pet, never chat body text.
+    const status = extractBracketBlock(actionCleaned, "状态栏", true);
+    const bubble = extractBracketBlock(status.cleaned, "气泡", true);
+    const mono = extractBracketBlock(bubble.cleaned, "内心", true);
 
     // 2.1. Collapse residual blank lines left by tag extraction
     const postCleaned = mono.cleaned.replace(/\n{3,}/g, "\n\n").trim();
@@ -780,6 +844,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         freshStateValues: parsedSV.stateValues,
         statusPanel: restore(status.content),
         innerMonologue: restore(mono.content),
+        petBubble: restore(bubble.content).replace(/\s+/g, " ").trim().slice(0, 120) || undefined,
         characterRemarkForUser,
     };
 }

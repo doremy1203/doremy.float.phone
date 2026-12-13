@@ -20,6 +20,7 @@ export async function POST(request: Request) {
         const text = typeof body.text === "string" ? body.text : "";
         if (!text.trim()) return NextResponse.json({ error: "missing_text" }, { status: 400 });
         const format = typeof body.format === "string" ? body.format : "mp3";
+        const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : "s2.1-pro";
         const payload: Record<string, unknown> = {
             text,
             format,
@@ -32,6 +33,8 @@ export async function POST(request: Request) {
             headers: {
                 Authorization: `Bearer ${apiKey}`,
                 "Content-Type": "application/json",
+                // Fish Audio selects the TTS model through this header, not the body.
+                model,
             },
             body: JSON.stringify(payload),
         });

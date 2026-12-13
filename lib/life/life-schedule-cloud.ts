@@ -11,6 +11,11 @@ import { cloudBreakerPaused, noteCloudFailure, noteCloudSuccess } from "@/lib/cl
 
 const PLAYER_ID = "player";
 const SNAPSHOT_RULE_ID = "life-schedule";
+// Cloud proactive scene delivery is paused after repeated WORKER_RESOURCE_LIMIT
+// failures. The full seven-day schedule remains local; do not upload its ~700KB
+// encrypted snapshot on every foreground-chat lease refresh while no cloud
+// evaluator is allowed to consume it. Re-enable only with a verified scheduler.
+export const LIFE_SCHEDULE_CLOUD_SYNC_ENABLED = false;
 const MAX_SNAPSHOT_AGE_MS = 5 * 60_000;
 let lastJson = "";
 let lastSyncedAt = 0;
@@ -24,6 +29,7 @@ function foregroundLeaseSnapshot(): { foregroundSceneId: string; foregroundLease
 
 
 export async function syncLifeScheduleSnapshot(force = false): Promise<boolean> {
+  if (!LIFE_SCHEDULE_CLOUD_SYNC_ENABLED) return false;
   if (typeof window === "undefined" || typeof fetch !== "function") return false;
   try {
     const state = loadVirtualLifeState();
@@ -87,17 +93,17 @@ export async function syncLifeScheduleSnapshot(force = false): Promise<boolean> 
     const scheduleSettings = {
       enabled: state.settings.enabled,
       autonomyEnabled: state.settings.enableCharacterAutonomy,
-      proactiveEnabled: state.settings.enableProactiveSceneMessages !== false,
-      proactiveIntervalMin: state.settings.proactiveSceneIntervalMinutes ?? 5,
-      proactiveIntervalMax: state.settings.proactiveSceneIntervalMaxMinutes ?? 15,
+      proactiveEnabled: false, // hard-off while the cloud evaluator is paused; weekly schedules remain intact.
+      proactiveIntervalMin: state.settings.proactiveSceneIntervalMinutes ?? 1,
+      proactiveIntervalMax: state.settings.proactiveSceneIntervalMaxMinutes ?? 3,
       scheduleVersion,
     };
     const fingerprint = JSON.stringify({ version: 5, playerLocationId, scenes, characterLocations, scheduleSlots, actorStates, scheduleSettings, ...foregroundLease, ...onlineChatLeaseSnapshot });
     if (!force && fingerprint === lastJson && Date.now() - lastSyncedAt < MAX_SNAPSHOT_AGE_MS) return true;
     const payload = { version: 5, updatedAt: new Date().toISOString(), playerLocationId, scenes, characterLocations, scheduleSlots, actorStates, ...scheduleSettings, ...foregroundLease, ...onlineChatLeaseSnapshot };
-    /* 连续失败已熔断：直接短路，别再打云端（省额度，等用户手动重试） */
+    /* 连续失败后退避：本轮先跳过，到点自动恢复，不会永久停止 */
     if (cloudBreakerPaused("life-snapshot")) {
-      recordLifeDiagnostic({ source: "云端快照", event: "日程位置同步", status: "error", detail: "云端连续失败已暂停自动同步，可在诊断页手动重试。", meta: { playerLocationId } });
+      recordLifeDiagnostic({ source: "云端快照", event: "日程位置同步", status: "error", detail: "云端连续失败，正在退避重试；到点会自动恢复，也可在诊断页立即重试。", meta: { playerLocationId } });
       return false;
     }
     const requestInit: RequestInit = {

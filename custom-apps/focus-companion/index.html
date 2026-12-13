@@ -7580,7 +7580,7 @@ VIEWS.ledger = function () {
 VIEWS.me = function () {
   const lib = cfg('punishLib') || [], texts = cfg('punishTexts') || [], wl = cfg('whitelist') || [];
   return `
-  <div class="card hero-soft"><h3>我的东西放哪了</h3>
+  <div class="card hero-soft"><h3>其他</h3>
     <div class="tiny mt6">内容和记录都收进这六个大类了，每个里面页顶都有标签切换。</div>
     <div class="hubgrid">
       ${[['plan', '🗓', '计划与邀请'], ['learn', '📕', '学习档案'], ['motiv', '💞', '激励中心'],
@@ -7688,7 +7688,7 @@ VIEWS.me = function () {
       <button class="btn sm grow" data-act="wallPickCustom">⬆️ 上传我的壁纸</button>
       ${cfg('customWallUse') ? `<button class="btn sm ghost" data-act="wallClearCustom">撤掉</button>` : ''}
     </div>
-    <div class="tiny mt6">${customWallUrl() ? '✅ 正在用你上传的壁纸（专注中/睡眠中的那张专属壁纸仍优先显示）。' : (cfg('customWallRef') ? '存过一张自定义壁纸，点「上传我的壁纸」可以换一张，或先点上面的按钮重新启用。' : '还没上传过。上传后它会铺满整个 APP 的背景。')}</div>
+    <div class="tiny mt6">${customWallUrl() ? '✅ 正在用你上传的壁纸。' : (cfg('customWallRef') ? '存过一张自定义壁纸，点「上传我的壁纸」可以换一张，或先点上面的按钮重新启用。' : '还没上传过。上传后它会铺满整个 APP 的背景。')}</div>
     <div class="chips mt10">
       <button class="chip ${wallMode() === 'none' ? 'on' : ''}" data-act="wallMode" data-v="none">🚫 全部不生成</button>
       <button class="chip ${wallMode() === 'ai' ? 'on' : ''}" data-act="wallMode" data-v="ai">🤖 只用 AI 生成</button>
@@ -11091,6 +11091,7 @@ async function playStoryFrom(from) {
   render();
 }
 let alarmTimer = null, lastAlarmFire = '';
+let sleepInviteTimer = null; // 带开始时间的睡眠邀约：到点自动开始的轮询
 function startAlarmLoop() {
   if (alarmTimer) return;
   alarmTimer = setInterval(checkAlarm, 20000);
@@ -17725,6 +17726,29 @@ TITLES.rcchat = ['抽背 · 聊天室', 'RECITE'];
    ========================================================== */
 /* 旧版本在用户答应邀请前就建了预约和催促任务：清掉这些没有「已答应」邀请的预约，
    避免用户明明没答应，却一直被催、最后还被按失约开罚。 */
+/* 过期的「new」邀约自动标记 expired：
+   不再占「TA 的邀请」计数、不再被同时间去重挡住新卡，历史区仍可查。 */
+async function expireStaleInvites() {
+  const now = Date.now();
+  const stale = (S.invites || []).filter(inv => inv && inv.status === 'new' && (() => {
+    if (inv.kind === 'focus') {
+      const m = String(inv.time || '').match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})/);
+      if (m) return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime() < now - 10 * 60000;
+      const hm = String(inv.time || '').match(/(\d{1,2})[：:](\d{2})/);
+      if (hm) { const d = new Date(); d.setHours(+hm[1], +hm[2], 0, 0); return d.getTime() < now - 10 * 60000; }
+      return false;
+    }
+    if (inv.kind === 'sleep') return now - Number(inv.at || 0) > 24 * 3600 * 1000;
+    return false;
+  })());
+  if (!stale.length) return;
+  for (const inv of stale) {
+    inv.status = 'expired';
+    inv.expiredAt = now;
+    if (inv.id) await DB.update(T.INVITE, inv.id, JSON.parse(JSON.stringify(inv)));
+  }
+}
+
 async function cleanupUnacceptedInviteAppts() {
   const accepted = new Set((S.invites || [])
     .filter(inv => inv && inv.status === 'accepted' && inv.apptId)
@@ -17763,6 +17787,7 @@ async function loadAll() {
   S.apptsLoaded = true;
   S.todos = ((await DB.list(T.TODO)) || []).filter(x => x && x.text).sort((a, b) => (b.at || 0) - (a.at || 0));
   S.invites = ((await DB.list(T.INVITE)) || []).filter(x => x && x.kind).sort((a, b) => (b.at || 0) - (a.at || 0));
+  await expireStaleInvites();
   await cleanupUnacceptedInviteAppts();
   S.qlogs = ((await DB.list(T.QA)) || []).filter(x => x && x.q).sort((a, b) => (b.at || 0) - (a.at || 0));
   S.qa = ((await DB.list(T.QA)) || []).sort((a, b) => (b.at || 0) - (a.at || 0));
@@ -17827,6 +17852,35 @@ async function boot() {
     }
     registerTools();          // 角色工具：APP 没打开时宿主也能把这段脚本拉起来执行
     startInviteListener();    // 卡片指令监听：[陪睡:…] / [约专注:…]
+    /* 带开始时间的睡眠邀约：每 30 秒扫一次已答应、到点未开始的，自动躺下。
+       只在 App 打开时有效；被杀后台到点不会自动开始（下次打开若已过点会立即开始）。 */
+    if (!sleepInviteTimer) {
+      sleepInviteTimer = setInterval(() => {
+        const due = (S.invites || []).find(inv => inv && inv.kind === 'sleep'
+          && inv.status === 'accepted' && !inv.consumedAt
+          && Number(inv.scheduledStartAt || 0) > 0
+          && Number(inv.scheduledStartAt) <= Date.now());
+        if (!due || S.sleep && S.sleep.running) return;
+        due.consumedAt = Date.now();
+        if (due.id) DB.update(T.INVITE, due.id, JSON.parse(JSON.stringify(due)));
+        void (async () => {
+          const ok = await startSleep(due.mode || '午睡', Number(due.minutes) || 30);
+          if (ok !== false) {
+            const st = S.sleep;
+            if (st) {
+              st.inviteLine = due.note || '到点了，来睡吧，我在。';
+              st.inviteChar = due.charId || '';
+              st.chat = (st.chat || []).concat([{ role: 'char', charId: due.charId || '', text: st.inviteLine, at: Date.now(), kind: 'invite' }]);
+              if (st.chat.length > 60) st.chat = st.chat.slice(-60);
+              await saveSleepSession();
+            }
+            notify('🌙 ' + charName(due.charId) + '陪你' + (due.mode || '午睡') + '开始了');
+            toast('到点了：' + charName(due.charId) + '陪你' + (due.mode || '午睡'));
+            render();
+          }
+        })();
+      }, 30000);
+    }
     await loadSettings();
     await loadChars();
     await loadAll();
@@ -18463,9 +18517,9 @@ function invitesHTML() {
     <div class="row mt6">${charAvatar(c)}<div class="bd" style="background:transparent;padding:0;font-size:13.5px">
       <div class="who">${esc(charName(inv.charId))}</div>${esc(inv.note || (isSleep ? '一起去睡会儿吧。' : '陪我学一会儿吧。'))}</div></div>
     <div class="kv mt6"><span class="k">${isSleep ? '一起' : '做什么'}</span><span>${esc(isSleep ? ((inv.mode || '午睡') + (inv.minutes ? ' · ' + inv.minutes + ' 分钟' : '')) : (inv.task || ''))}</span></div>
-    ${!isSleep && inv.time ? `<div class="kv"><span class="k">时间</span><span>${esc(inv.time)}${invTimeHint(inv.time)}</span></div>` : ''}
+    ${inv.time ? `<div class="kv"><span class="k">时间</span><span>${esc(inv.time)}${isSleep ? '（答应后到点自动开始）' : invTimeHint(inv.time)}</span></div>` : ''}
     <div class="row mt10" style="gap:8px">
-      <button class="btn primary grow" data-act="inviteAccept" data-id="${esc(inv.id)}" data-mode="${(!isSleep && (inv.time || inv.apptId)) ? 'book' : 'now'}">${isSleep ? '🌙 躺下，开始记录' : ((inv.time || inv.apptId) ? '✅ 答应他，到点来催' : '▶️ 答应他，现在开始')}</button>
+      <button class="btn primary grow" data-act="inviteAccept" data-id="${esc(inv.id)}" data-mode="${(!isSleep && (inv.time || inv.apptId)) ? 'book' : 'now'}">${isSleep ? (inv.time && Number(inv.scheduledStartAt || 0) > Date.now() ? '🌙 答应，到点自动开始' : '🌙 躺下，开始记录') : ((inv.time || inv.apptId) ? '✅ 答应他，到点来催' : '▶️ 答应他，现在开始')}</button>
       <button class="btn ghost" data-act="inviteDismiss" data-id="${esc(inv.id)}">先不了</button></div>
     ${!isSleep ? `<div class="row mt8" style="gap:8px">
       <button class="btn ghost sm grow" data-act="inviteReschedule" data-id="${esc(inv.id)}">🕐 改个时间</button>
@@ -18588,6 +18642,19 @@ Object.assign(ACTIONS, {
     if (S.session && S.session.status === 'running') { toast('你现在已经在专注里了'); go('running'); return; }
     if (inv.kind === 'sleep') {
       if (S.sleep && S.sleep.running) { toast('已经在记录睡眠了'); go('sleep'); return; }
+      /* 带开始时间的睡眠邀约：答应后排到点自动开始（App 在线时每 30 秒检查一次）；
+         到点前不占用睡眠记录。 */
+      const scheduledStartAt = Number(inv.scheduledStartAt || 0);
+      if (scheduledStartAt > Date.now() + 30000) {
+        inv.status = 'accepted'; inv.acceptedAt = Date.now();
+        if (inv.id) await DB.update(T.INVITE, inv.id, JSON.parse(JSON.stringify(inv)));
+        S.settings.sleepCharIds = inv.charId ? [inv.charId] : (cfg('sleepCharIds') || []);
+        await saveSettings(true);
+        if (cid) await syncTimeline(cid, `用户答应了 ${pad2(new Date(scheduledStartAt).getHours())}:${pad2(new Date(scheduledStartAt).getMinutes())} 一起${inv.mode || '午睡'}；到点会自动开始。`, 'sleep_invite_accepted', {});
+        toast('已答应：' + pad2(new Date(scheduledStartAt).getHours()) + ':' + pad2(new Date(scheduledStartAt).getMinutes()) + ' 自动开始' + (inv.mode || '午睡'));
+        render();
+        return;
+      }
       inv.status = 'accepted'; inv.acceptedAt = Date.now();
       if (inv.id) await DB.update(T.INVITE, inv.id, JSON.parse(JSON.stringify(inv)));
       S.settings.sleepCharIds = inv.charId ? [inv.charId] : (cfg('sleepCharIds') || []);
@@ -18937,15 +19004,29 @@ function registerTools() {
     const mode = ['小憩', '午睡', '长睡眠'].indexOf(String((args && args.mode) || '')) >= 0 ? String(args.mode) : '午睡';
     const minutes = clamp(Number((args && args.minutes) || 30), 0, 1440);
     const cid = (ctx && ctx.characterId) || (args && args.characterId) || anyCharId();
+    /* 可选开始时间（HH:MM）：今天已过就排到明天。邀约带 scheduledStartAt，
+       用户答应后到点自动开始（需 App 在线）；不带时间则保持原「一键躺下」。 */
+    let timeStr = String((args && args.time) || '').trim();
+    let scheduledStartAt = 0;
+    const tm = timeStr.match(/^(\d{1,2})[：:](\d{2})$/);
+    if (tm) {
+      timeStr = ('0' + clamp(Number(tm[1]), 0, 23)).slice(-2) + ':' + ('0' + clamp(Number(tm[2]), 0, 59)).slice(-2);
+      const d = new Date(); d.setHours(clamp(Number(tm[1]), 0, 23), clamp(Number(tm[2]), 0, 59), 0, 0);
+      if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+      scheduledStartAt = d.getTime();
+    } else { timeStr = ''; }
     const rec = await pushInvite({
       kind: 'sleep', mode: mode, minutes: minutes, note: String((args && args.note) || '').slice(0, 120),
-      charId: cid, at: Date.now(), status: 'new', from: 'tool'
+      charId: cid, at: Date.now(), status: 'new', from: 'tool',
+      ...(timeStr ? { time: timeStr, scheduledStartAt } : {})
     });
-    if (cid) await syncTimeline(cid, `你主动邀用户一起${mode}（${minutes || '不定时'} 分钟）：${(args && args.note) || '（没留言）'}`, 'sleep_invite', {});
+    if (cid) await syncTimeline(cid, scheduledStartAt
+      ? `你邀用户 ${timeStr} 一起${mode}（${minutes || '不定时'} 分钟）：${(args && args.note) || '（没留言）'}。TA 答应后到点会自动开始。`
+      : `你主动邀用户一起${mode}（${minutes || '不定时'} 分钟）：${(args && args.note) || '（没留言）'}`, 'sleep_invite', {});
     return {
       success: true,
-      data: { inviteId: rec ? rec.id : '', mode: mode, minutes: minutes },
-      userNotice: '邀请已发给他：他打开专注 APP 就能一键躺下'
+      data: { inviteId: rec ? rec.id : '', mode: mode, minutes: minutes, time: timeStr || undefined, scheduledStartAt: scheduledStartAt || undefined },
+      userNotice: scheduledStartAt ? ('邀约已发出：' + timeStr + ' 一起' + mode + '；TA 答应后到点自动开始') : '邀请已发给他：他打开专注 APP 就能一键躺下'
     };
   });
   /* 6) 角色主动解除看守锁 */

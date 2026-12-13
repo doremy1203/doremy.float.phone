@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback, useContext } from "react";
-import { Plus, Play, Pause, AlertCircle, RefreshCw, FileEdit, Trash2, X, Check, Upload, List } from "lucide-react";
+import { Plus, Play, Pause, AlertCircle, RefreshCw, FileEdit, Trash2, X, Check, Upload, List, PenLine } from "lucide-react";
 import { SettingsContext } from "../phone-settings-app";
 import type { VoiceApiConfig } from "@/lib/settings-types";
 import { loadVoiceConfigs, saveVoiceConfigs } from "@/lib/settings-storage";
@@ -61,6 +61,81 @@ const DEFAULT_MINIMAX_MODELS = [
     { id: "speech-01-hd", name: "speech-01-hd" },
     { id: "speech-01-turbo", name: "speech-01-turbo (速度快/性价比高)" },
 ];
+
+/** Common model IDs shown as a dropdown; anything else remains one click away via 手动输入. */
+const VOICE_MODEL_OPTIONS: Record<string, { id: string; name: string }[]> = {
+    ElevenLabs: [
+        { id: "eleven_multilingual_v2", name: "eleven_multilingual_v2（多语言，默认）" },
+        { id: "eleven_v3", name: "eleven_v3（最新表现力）" },
+        { id: "eleven_turbo_v2_5", name: "eleven_turbo_v2_5（低延迟）" },
+        { id: "eleven_flash_v2_5", name: "eleven_flash_v2_5（最快/便宜）" },
+        { id: "eleven_turbo_v2", name: "eleven_turbo_v2" },
+        { id: "eleven_flash_v2", name: "eleven_flash_v2" },
+        { id: "eleven_multilingual_v1", name: "eleven_multilingual_v1" },
+        { id: "eleven_monolingual_v1", name: "eleven_monolingual_v1（仅英语）" },
+    ],
+    FishAudio: [
+        { id: "s2.1-pro", name: "s2.1-pro（兼容默认）" },
+        { id: "s3-pro", name: "s3-pro（推荐，需账号支持）" },
+        { id: "s2.1-pro-free", name: "s2.1-pro-free" },
+        { id: "drama-3", name: "drama-3（多角色）" },
+        { id: "s1", name: "s1（旧版）" },
+    ],
+    MiMo: [
+        { id: "mimo-v2.5-tts", name: "mimo-v2.5-tts（默认）" },
+    ],
+};
+
+function VoiceModelField({ model, options, manual, onManualChange, onChange }: {
+    model: string;
+    options: { id: string; name: string }[];
+    manual: boolean;
+    onManualChange: (manual: boolean) => void;
+    onChange: (model: string) => void;
+}) {
+    const known = options.some(option => option.id === model);
+    return (
+        <>
+            {manual ? (
+                <div className="flex gap-2">
+                    <Input
+                        type="text"
+                        value={model || ""}
+                        onChange={(e) => onChange(e.target.value)}
+                        placeholder="手动输入模型 ID"
+                        className="flex-1"
+                    />
+                    <button
+                        type="button"
+                        onClick={() => onManualChange(false)}
+                        className="ui-icon-btn"
+                        aria-label="返回模型下拉选择"
+                        title="返回模型下拉选择"
+                    >
+                        <List size={20} />
+                    </button>
+                </div>
+            ) : (
+                <select
+                    value={known ? model : "__manual__"}
+                    onChange={(e) => {
+                        if (e.target.value === "__manual__") {
+                            onManualChange(true);
+                            return;
+                        }
+                        onChange(e.target.value);
+                    }}
+                    className="ui-select"
+                >
+                    {options.map(option => (
+                        <option key={option.id} value={option.id}>{option.name}</option>
+                    ))}
+                    <option value="__manual__">手动输入...</option>
+                </select>
+            )}
+        </>
+    );
+}
 
 const MINIMAX_LANGUAGE_OPTIONS = [
     { value: "", label: "不指定（保持默认）" },
@@ -223,6 +298,9 @@ function normalizeVoiceConfigs(configs: VoiceApiConfig[]): VoiceApiConfig[] {
     return configs
         .filter(config => SUPPORTED_VOICE_PROVIDERS.has(config.provider))
         .map(config => {
+            if (config.provider === "FishAudio" && (!config.model || config.model === "speech-1.5")) {
+                return { ...config, model: "s2.1-pro" };
+            }
             if (config.provider !== "Minimax") return config;
             const baseUrl = MINIMAX_BASE_URL_OPTIONS.some(option => option.baseUrl === config.baseUrl)
                 ? config.baseUrl
@@ -345,17 +423,17 @@ export function VoiceSettings() {
         }
         if (providerOption === "ElevenLabs") {
             updateConfig(id, { provider: "ElevenLabs", baseUrl: "https://api.elevenlabs.io", model: "eleven_multilingual_v2", defaultVoice: "21m00Tcm4TlvDq8ikWAM", outputFormat: "mp3" });
-            setManualModelIds(prev => ({ ...prev, [id]: true }));
+            setManualModelIds(prev => ({ ...prev, [id]: false }));
             return;
         }
         if (providerOption === "FishAudio") {
-            updateConfig(id, { provider: "FishAudio", baseUrl: "https://api.fish.audio", model: "speech-1.5", defaultVoice: "", outputFormat: "mp3" });
-            setManualModelIds(prev => ({ ...prev, [id]: true }));
+            updateConfig(id, { provider: "FishAudio", baseUrl: "https://api.fish.audio", model: "s2.1-pro", defaultVoice: "", outputFormat: "mp3" });
+            setManualModelIds(prev => ({ ...prev, [id]: false }));
             return;
         }
         if (providerOption === "MiMo") {
             updateConfig(id, { provider: "MiMo", baseUrl: "https://api.xiaomimimo.com/v1", model: "mimo-v2.5-tts", defaultVoice: "冰糖", outputFormat: "wav" });
-            setManualModelIds(prev => ({ ...prev, [id]: true }));
+            setManualModelIds(prev => ({ ...prev, [id]: false }));
             return;
         }
         const wasMinimax = current?.provider === "Minimax";
@@ -791,7 +869,13 @@ export function VoiceSettings() {
                                                 </div>
                                                 <div className="flex flex-col gap-1">
                                                     <label className="menu-desc ml-1">语音模型 (TTS Model)</label>
-                                                    <Input type="text" value={config.model || ""} onChange={(e) => updateConfig(config.id, { model: e.target.value })} placeholder="官方模型 ID" />
+                                                    <VoiceModelField
+                                                        model={config.model || ""}
+                                                        options={VOICE_MODEL_OPTIONS[config.provider] ?? []}
+                                                        manual={Boolean(manualModelIds[config.id])}
+                                                        onManualChange={(manual) => setManualModelIds(prev => ({ ...prev, [config.id]: manual }))}
+                                                        onChange={(model) => updateConfig(config.id, { model })}
+                                                    />
                                                 </div>
                                                 <div className="flex flex-col gap-1">
                                                     <label className="menu-desc ml-1">输出格式</label>
@@ -938,7 +1022,12 @@ export function VoiceSettings() {
                                             <label className="menu-desc ml-1">默认音色 (Default Voice) 或 自定义 Voice ID</label>
                                             <div className="flex flex-col gap-2">
                                                 <div className="flex gap-2">
-                                                    {manualVoiceIds[config.id] ? (
+                                                    {(manualVoiceIds[config.id] || (() => {
+                                                        // 当前音色不在下拉选项里（手动填过的 ID、克隆 ID、列表未同步）
+                                                        // 时必须直接显示输入框；否则下拉停在“手动输入...”上却没有输入框。
+                                                        const opts = voiceOptionsForConfig(config, fetchedVoices);
+                                                        return Boolean(config.defaultVoice) && !opts.some(v => v.id === config.defaultVoice);
+                                                    })()) ? (
                                                         <>
                                                             <Input
                                                                 type="text"
@@ -980,6 +1069,15 @@ export function VoiceSettings() {
                                                             );
                                                         })()
                                                     )}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setManualVoiceIds(prev => ({ ...prev, [config.id]: true }))}
+                                                        className="ui-icon-btn"
+                                                        aria-label="手动输入音色 ID"
+                                                        title="手动输入音色 ID"
+                                                    >
+                                                        <PenLine size={18} />
+                                                    </button>
                                                     <button
                                                         onClick={() => togglePreview(config)}
                                                         className="ui-icon-btn"

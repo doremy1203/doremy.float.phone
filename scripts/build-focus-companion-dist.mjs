@@ -50,7 +50,7 @@ const sourceTs = [
   " * 功能与装到应用市场的版本完全一致，但不需要用户手动安装。",
   " *",
   " * 源文件：custom-apps/focus-companion/index.html（改完跑 scripts/build-focus-companion-dist.mjs 重新生成）。",
-  " * 本版相对市场 zip v1.9.4 的改动（内置化修复，见 docs/focus-companion-builtin-migration-plan.md §5/§8）：",
+  " * 本版相对市场 zip v1.9.4 的改动（内置化修复）：",
   " *   1. 统一生图闸门 canGenWall：自定义壁纸启用后默认暂停 AI 生图，奖励壁纸也受总开关控制；",
   " *   2. 设置页壁纸改为四选一模式（全部不生成 / 只用AI / 只用我的 / 两者都要）；",
   " *   3. 导出与保存图片走宿主原生通道（media.download / media.save），APK 里不再依赖 <a download>。",

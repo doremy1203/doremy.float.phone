@@ -246,6 +246,9 @@ export function loadNativeTimeline(
                 else if (msg.mediaType === "contact_card") {
                     content = `[名片:${msg.mediaData?.contactCardName || msg.mediaData?.label || "联系人"}]`;
                 }
+                else if (msg.mediaType === "family_card") {
+                    content = `[亲属卡邀请:${msg.mediaData?.familyCardId || ""}:${msg.mediaData?.familyCardLabel || "亲属卡"}:每月额度¥${msg.mediaData?.familyCardMonthlyLimit || 0}:发卡方=${msg.mediaData?.familyCardIssuerType === "character" ? "角色" : "用户"}:状态=${msg.mediaData?.familyCardClaimStatus || "pending"}]`;
+                }
                 else if (msg.mediaType === "gift") {
                     const giftName = msg.mediaData?.giftName || msg.mediaData?.label || "礼物";
                     content = msg.mediaData?.recipientName
@@ -351,6 +354,9 @@ export function loadNativeTimeline(
                 else if (msg.mediaType === "transfer") content = `[转账:${msg.mediaData?.amount ?? 0}:${msg.mediaData?.label || "转账"}]`;
                 else if (msg.mediaType === "contact_card") {
                     content = `[名片:${msg.mediaData?.contactCardName || msg.mediaData?.label || "联系人"}]`;
+                }
+                else if (msg.mediaType === "family_card") {
+                    content = `[亲属卡邀请:${msg.mediaData?.familyCardId || ""}:${msg.mediaData?.familyCardLabel || "亲属卡"}:每月额度¥${msg.mediaData?.familyCardMonthlyLimit || 0}:发卡方=${msg.mediaData?.familyCardIssuerType === "character" ? "角色" : "用户"}:状态=${msg.mediaData?.familyCardClaimStatus || "pending"}]`;
                 }
                 else if (msg.mediaType === "gift") {
                     const giftName = msg.mediaData?.giftName || msg.mediaData?.label || "礼物";

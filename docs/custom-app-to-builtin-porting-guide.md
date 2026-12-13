@@ -2,7 +2,6 @@
 
 > 适用：把一个「应用市场 zip 包」形态的自定义 app（单文件 HTML + manifest.json + resources）转成仓库内置 app。
 > 参考范本：`lib/builtin-apps/heartcraft-*`（完整范本，含工具/指令/事件/数据迁移）、`lib/builtin-apps/call-stats-*`（最简范本）。
-> 配套实例：[doris.focus.companion 迁移方案](./focus-companion-builtin-migration-plan.md)。
 
 ## 0. 三种应用形态，先判断你要哪种
 

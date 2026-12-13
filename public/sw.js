@@ -1,5 +1,5 @@
-// v22：分片缓存自愈（部署换版后 _next/static 旧 chunk 不再导致 ChunkLoadError）。
-const CACHE_VERSION = "ai-phone-pwa-v22";
+// v24：清缓存（状态栏心情值字段、桌宠互动留痕与系统条目折叠、角色桌宠工具、删摸头/谴责）。
+const CACHE_VERSION = "ai-phone-pwa-v27";
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 

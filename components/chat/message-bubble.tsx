@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useRef, useMemo, memo, type Component
 import { findCustomStickerByName, resolveCustomStickerUrl } from "@/lib/custom-sticker-storage";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
-import { ChatMessage, createOrGetSession, loadChatAppSettings, resolveMeetingInviteCardConfig, updateMessageMediaStatus, updateMessageMediaData } from "@/lib/chat-storage";
+import { ChatMessage, createOrGetSession, loadChatAppSettings, pushChatMessage, resolveMeetingInviteCardConfig, updateMessageMediaStatus, updateMessageMediaData } from "@/lib/chat-storage";
 import { resolveContactCard } from "@/lib/contact-card";
 import { loadCharacters } from "@/lib/character-storage";
 import { CHAT_OPEN_SESSION_EVENT, dispatchOpenAddContact } from "@/lib/chat-notification-events";
@@ -102,6 +102,8 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
             return <GiftBubble msg={msg} />;
         case "contact_card":
             return <ContactCardBubble msg={msg} characterId={characterId} />;
+        case "family_card":
+            return <FamilyCardBubble msg={msg} charName={charName} userName={userName} />;
         case "payment_request":
             return <PaymentRequestBubble msg={msg} charName={charName} userName={userName} onShowDetail={onShowDetail} />;
         case "app_card":
@@ -151,6 +153,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         if (prev.msg.isRetracted !== next.msg.isRetracted) return false;
         if (prev.msg.isTyping !== next.msg.isTyping) return false;
         if (prev.msg.mediaData?.status !== next.msg.mediaData?.status) return false;
+        if (prev.msg.mediaData?.familyCardClaimStatus !== next.msg.mediaData?.familyCardClaimStatus) return false;
         if (prev.msg.mediaData?.label !== next.msg.mediaData?.label) return false;
         if ((prev.msg.mediaData?.imageRefs || []).join("|") !== (next.msg.mediaData?.imageRefs || []).join("|")) return false;
         if (prev.msg.mediaData?.imageRefsExcludePrimary !== next.msg.mediaData?.imageRefsExcludePrimary) return false;
@@ -808,6 +811,51 @@ function TransferBubble({ msg, charName, userName, onShowDetail }: {
                 <span>微信转账</span>
                 {isReceived && <span>已收款</span>}
                 {isDeclined && <span>已退回</span>}
+            </div>
+        </div>
+    );
+}
+
+// ── Family Card Invitation ───────────────────────
+
+function FamilyCardBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: string; userName?: string }) {
+    const d = msg.mediaData;
+    const normalizedUserName = userName?.trim();
+    const userLabel = normalizedUserName && normalizedUserName !== "你" ? normalizedUserName : "{{user}}";
+    const issuer = d?.familyCardIssuerType === "character" ? (d?.familyCardIssuerName || charName || "TA") : userLabel;
+    const beneficiary = d?.familyCardBeneficiaryType === "character" ? (charName || "TA") : userLabel;
+    const active = d?.status !== "declined" && d?.familyCardClaimStatus !== "declined";
+    const statusLabel = active ? "ACTIVE · 已开通" : d?.status === "declined" ? "已停用" : "已开卡";
+    const amount = Number(d?.familyCardMonthlyLimit || 0).toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    return (
+        <div className="w-[240px] max-w-full min-w-0">
+            <div className="relative flex aspect-[1.586/1] w-full min-h-0 flex-col overflow-hidden rounded-[18px] border border-[#c5a45e] bg-[linear-gradient(125deg,#08090c_0%,#242018_48%,#08090c_100%)] p-3.5 text-[#e8d2a0] shadow-[0_10px_28px_rgba(0,0,0,.32)]">
+                <div aria-hidden="true" className="pointer-events-none absolute inset-[5px] rounded-[15px] border border-[#b9944d]/40" />
+                <div aria-hidden="true" className="pointer-events-none absolute -right-8 -top-10 h-36 w-36 rounded-full border border-[#d7b66c]/20" />
+                <div aria-hidden="true" className="pointer-events-none absolute -right-3 -top-5 h-24 w-24 rounded-full border border-[#d7b66c]/15" />
+                <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                    <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                            <div className="text-[10px] font-semibold tracking-[.24em] text-[#d7b66c]">FAMILY CARD</div>
+                            <div className="mt-1 truncate text-[13px] font-medium tracking-[.1em] text-[#f4e8cc]">{d?.familyCardLabel || "亲属卡"}</div>
+                        </div>
+                        <span className="shrink-0 rounded-full border border-[#c5a45e]/55 bg-[#c5a45e]/10 px-2.5 py-1 text-[10px] text-[#e8d2a0]">{statusLabel}</span>
+                    </div>
+                    <div className="mt-5 flex items-end justify-between gap-2">
+                        <div className="min-w-0">
+                            <div className="mb-1 text-[10px] text-[#cbb98e]/75">MONTHLY LIMIT</div>
+                            <div className="truncate text-[clamp(27px,7vw,34px)] font-semibold leading-none tracking-wide text-[#f2dfb4]">¥{amount}</div>
+                        </div>
+                        <div className="mb-0.5 min-w-0 shrink-0 text-right">
+                            <div className="text-[9px] tracking-[.16em] text-[#bda56f]/65">持卡人</div>
+                            <div className="max-w-[120px] truncate text-[12px] font-medium text-[#f1e4c5]">{beneficiary}</div>
+                        </div>
+                    </div>
+                    <div className="mt-auto flex min-w-0 items-center justify-between gap-2 border-t border-[#b9944d]/45 pt-3">
+                        <span className="shrink-0 text-[12px] font-medium text-[#e4d1a7]">亲属卡</span>
+                        <span className="min-w-0 truncate text-right text-[11px] text-[#bda56f]">发卡人：{issuer}</span>
+                    </div>
+                </div>
             </div>
         </div>
     );

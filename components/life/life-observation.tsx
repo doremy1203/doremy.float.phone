@@ -30,6 +30,8 @@ type ObservationEntry = {
   people?: string[];
   imageMediaRef?: string;
   imagePrompt?: string;
+  /** 来源标注（生活描写 / 已记录事件）：卡片元数据小标签，不混进正文。 */
+  sourceNote?: string;
 };
 type CharacterObservationConfig = { enabled: boolean; intervalMinutes: number; lastGeneratedAt?: string; coveredUntil?: string };
 type ObservationData = {
@@ -42,6 +44,12 @@ const DEFAULT_DATA: ObservationData = { settings: { retentionDays: 90, maxBackfi
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, Number.isFinite(value) ? value : min));
 const fmt = (value: string) => new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 const makeId = () => "observation-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+// 旧模型习惯把「（生活描写）/轻微补写」这类来源标注写进正文；来源属于元数据，
+// 保存和渲染时都剥掉，不混进段落。
+const stripSourceAnnotations = (text: string) => text
+  .replace(/^[（(【\[]?\s*(?:生活描写|轻微补写|补写|AI补写|AI 补写|推断|虚构|合理补写)[^）)】\]]{0,30}[）)】\]]?\s*[:：，,、]?\s*/g, "")
+  .replace(/[（(]\s*(?:生活描写|轻微补写|补写|AI补写|AI 补写)[^）)]{0,30}[）)]\s*/g, "")
+  .trim();
 
 function loadData(): ObservationData {
   try {
@@ -97,7 +105,43 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
   dataRef.current = data;
   const selectedCharacter = characters.find(character => character.id === selectedId) ?? null;
   const selectedConfig = selectedId ? data.characters[selectedId] ?? { enabled: false, intervalMinutes: 180 } : null;
-  const selectedEntries = useMemo(() => data.entries.filter(entry => entry.characterId === selectedId).sort((a, b) => b.toAt.localeCompare(a.toAt)), [data.entries, selectedId]);
+  // 同一批补写的所有卡片 fromAt/toAt 相同，按 toAt 排序分不出先后；
+  // 优先用卡片自带的 eventTime（"11-27 14:30" / "11月27日 14:30" / "14:30"）倒序，
+  // 解析不出来时按数组顺序倒序——生成时就是按时间正序写入的，倒过来即最新在前。
+  const eventTimeKey = (entry: ObservationEntry): number | null => {
+    const raw = String(entry.eventTime || "").trim();
+    if (!raw) return null;
+    const base = new Date(entry.toAt);
+    if (!Number.isFinite(base.getTime())) return null;
+    let match = raw.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?[^0-9]*(\d{1,2})[:：时](\d{2})?/);
+    if (match) {
+      return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5] || "0")).getTime();
+    }
+    match = raw.match(/(\d{1,2})[-/月](\d{1,2})日?[^0-9]*(\d{1,2})[:：时](\d{2})?/);
+    if (match) {
+      return new Date(base.getFullYear(), Number(match[1]) - 1, Number(match[2]), Number(match[3]), Number(match[4] || "0")).getTime();
+    }
+    match = raw.match(/(\d{1,2})[:：时](\d{2})?/);
+    if (match) {
+      return new Date(base.getFullYear(), base.getMonth(), base.getDate(), Number(match[1]), Number(match[2] || "0")).getTime();
+    }
+    return null;
+  };
+  const selectedEntries = useMemo(() => {
+    const indexed = data.entries
+      .map((entry, index) => ({ entry, index }))
+      .filter(item => item.entry.characterId === selectedId);
+    indexed.sort((a, b) => {
+      const timeA = eventTimeKey(a.entry);
+      const timeB = eventTimeKey(b.entry);
+      if (timeA !== null && timeB !== null && timeA !== timeB) return timeB - timeA;
+      const createdA = Date.parse(a.entry.createdAt) || 0;
+      const createdB = Date.parse(b.entry.createdAt) || 0;
+      if (createdA !== createdB) return createdB - createdA;
+      return b.index - a.index;
+    });
+    return indexed.map(item => item.entry);
+  }, [data.entries, selectedId]);
 
   const refresh = useCallback(() => setData(loadData()), []);
   useEffect(() => {
@@ -195,12 +239,13 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
       const prompt: ChatMessage = {
         id: makeId(), sessionId: session.id, role: "user", status: "sent", createdAt: new Date().toISOString(),
         content: [
-          "【生活系统·观察TA的生活】请把这段时间拆成多个独立的重要事件卡片，而不是一大段长文。只输出 JSON 对象，包含 events 数组；每项包含 time（时间段）、location（地点）、people（人物数组）、title（事件标题）、description（具体描写）。每个事件必须是一个独立、可单独配图的连续场景；按时间顺序排列，通常生成2—8张，事件不足时不要凑数。不要把计划冒充已发生的事实，不要假装玩家在场，不要编造重大事件。所有事件的 time 必须是这段时间内已经过去的具体时刻，禁止出现任何未来时间。",
+          "【生活系统·观察TA的生活】请把这段时间拆成多个独立的重要事件卡片，而不是一大段长文。只输出 JSON 对象，包含 events 数组；每项包含 time（时间段）、location（地点）、people（人物数组）、title（事件标题）、description（具体描写）、kind（\"recorded\"=已确认事件，\"embellished\"=含合理补写）。每个事件必须是一个独立、可单独配图的连续场景；按时间顺序排列，通常生成2—8张，事件不足时不要凑数。不要把计划冒充已发生的事实，不要假装玩家在场，不要编造重大事件。所有事件的 time 必须是这段时间内已经过去的具体时刻，禁止出现任何未来时间。",
            "当前用户显示名称：" + (userDisplayName) + "。如果记录确实提到当前用户，请在 JSON 中使用字面占位符 {{user}}，不要写死显示名称；不要把 {{user}} 用来指代其他人物。",
           "时间范围：" + new Date(fromMs).toISOString() + " 至 " + new Date(nowMs).toISOString(),
           "每张卡片首先总结一个行程/活动的结果：这段时间角色在哪里、做了什么、事情进展到哪一步；不要按聊天消息逐条复述，也不要把 timeline 的每条记录改写成一句话。",
           "每个行程总结下，只挑选有画面感的关键时刻展开成生活片段：动作、光线、声音、手边物品、未被注意的小习惯、短暂迟疑或情绪变化。让场景有连续空间感与氛围，像生活切片，而不是聊天摘要或流水账。",
-          "可合理补写轻微、符合人设的日常细节，但必须标记为生活描写而非已确认事实；不得编造重大事件、对话、用户在场或角色不可能知道的信息。行程是计划而非已发生事实，实际记录优先。",
+          "可以补写轻微、符合人设的日常细节让场景连贯，但不得编造重大事件、对话、用户在场或角色不可能知道的信息。行程是计划而非已发生事实，实际记录优先。",
+          "【输出纪律】description 是给用户直接阅读的正文：禁止把来源/性质标注（如「生活描写」「轻微补写」）写进正文，来源信息一律放在每项的 kind 字段：已确认事件填 \"recorded\"，含合理补写的填 \"embellished\"。除 JSON 外不要输出任何说明文字。",
           "每张卡片都要有明确的场景核心和总结，细节为场景服务；避免重复同一件事，按时间顺序排列，并自然落在当前时间附近，留下仍在继续的生活状态。",
           worldContext,
           "【角色行程】\n" + scheduleText,
@@ -220,12 +265,12 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
       }
       if (!rawContent) throw new Error("模型返回了空内容");
       const cleaned = rawContent.replace(/^\x60{3}(?:json)?\s*/i, "").replace(/\s*\x60{3}$/, "");
-      let events: Array<{ time?: string; location?: string; people?: string[]; title?: string; description?: string }> = [];
+      let events: Array<{ time?: string; location?: string; people?: string[]; title?: string; description?: string; kind?: string }> = [];
       try {
         const first = cleaned.indexOf("{"), last = cleaned.lastIndexOf("}");
         if (first >= 0 && last > first) {
           const parsed = JSON.parse(cleaned.slice(first, last + 1)) as { events?: unknown };
-          if (Array.isArray(parsed.events)) events = parsed.events.filter((item): item is { time?: string; location?: string; people?: string[]; title?: string; description?: string } => Boolean(item && typeof item === "object" && typeof (item as { description?: unknown }).description === "string"));
+          if (Array.isArray(parsed.events)) events = parsed.events.filter((item): item is { time?: string; location?: string; people?: string[]; title?: string; description?: string; kind?: string } => Boolean(item && typeof item === "object" && typeof (item as { description?: unknown }).description === "string"));
         }
       } catch { /* 旧模型未按 JSON 返回时，继续用分段回退以保留内容。 */ }
       if (!events.length) throw new Error("模型没有按 JSON 返回 events；请重试，不会保存散文兜底");
@@ -234,8 +279,9 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
         id: makeId(), characterId: character.id, characterName: character.name,
         fromAt: new Date(fromMs).toISOString(), toAt: new Date(nowMs).toISOString(), createdAt,
         title: String(event.title || "生活片段").slice(0, 80), eventTime: String(event.time || "").slice(0, 100), locationName: String(event.location || "").slice(0, 100),
+        sourceNote: String(event.kind || "").trim() === "recorded" ? "已记录事件" : String(event.kind || "").trim() === "embellished" ? "生活描写 · 含合理补写" : "生活片段",
         people: Array.isArray(event.people) ? event.people.filter(item => typeof item === "string").slice(0, 8).map(item => item === "用户" || item === userDisplayName ? "{{user}}" : item) : [],
-        content: String(event.description || "").trim()
+        content: stripSourceAnnotations(String(event.description || ""))
           .replace(/用户/g, "{{user}}"),
       })).filter(entry => entry.content);
       if (!entries.length) throw new Error("模型没有返回可保存的事件卡片");
@@ -272,6 +318,7 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
   }, [characters, generateForCharacter]);
 
   const openCharacter = (character: Character) => {
+    // 打开观察页只查看，不触发生成；补写必须走显式的「继续补写」按钮。
     setSelectedId(character.id);
     const config = data.characters[character.id] ?? { enabled: false, intervalMinutes: 180 };
     if (!config.coveredUntil) {
@@ -280,7 +327,6 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
       const start = new Date(now.getTime() - data.settings.maxBackfillDays * 86_400_000).toISOString();
       updateData(current => ({ ...current, characters: { ...current.characters, [character.id]: { ...config, coveredUntil: start } } }));
     }
-    void generateForCharacter(character, true);
   };
   const generateEntryImage = async (entry: ObservationEntry) => {
     if (imageBusyId) return;
@@ -292,7 +338,7 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
           "根据以下生活观察记录生成一张写实感/插画感的单帧生活场景图。画面只呈现一个连续场景，不要拼贴、漫画分格、字幕或水印。角色外观应尽量遵循角色卡与已配置的角色参考图。",
           "角色：" + entry.characterName,
           "生活时间：" + fmt(entry.fromAt) + " 至 " + fmt(entry.toAt),
-          "生活记录：\n" + renderUserNameMacro(entry.content, userDisplayName).slice(0, 5000),
+          "生活记录：\n" + renderUserNameMacro(stripSourceAnnotations(entry.content), userDisplayName).slice(0, 5000),
           "请优先选择记录中最有画面感的一个片段，保持人物动作、地点、光线和氛围与文字一致。",
         ].join("\n\n"),
         characterId: entry.characterId,
@@ -360,10 +406,47 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
          <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-stone-100 bg-white/80 p-3"><div className="min-w-0"><p className="text-sm font-medium text-stone-700">自动生活描写</p><p className="mt-0.5 text-xs text-stone-500">每隔设定时间生成；仅应用前台运行。</p></div><input type="checkbox" aria-label="开启该角色自动生活描写" checked={selectedConfig?.enabled ?? false} onChange={event => updateData(current => ({ ...current, characters: { ...current.characters, [selectedCharacter.id]: { ...(current.characters[selectedCharacter.id] ?? { intervalMinutes: 180 }), enabled: event.target.checked } } }))}/></div>
       </article>
       {busyId === selectedCharacter.id && <div className="rounded-xl bg-white/80 p-3 text-sm text-stone-600">正在生成…</div>}
-      {selectedEntries.map(entry => <article key={entry.id} className="rounded-2xl border border-stone-200/70 bg-white/85 p-4 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2"><div className="flex items-center gap-2 text-xs font-semibold text-[var(--life-accent)]"><BookOpen size={15}/>{entry.eventTime || (fmt(entry.fromAt) + " — " + fmt(entry.toAt))}</div><div className="flex items-center gap-3"><button type="button" disabled={imageBusyId === entry.id} onClick={() => void generateEntryImage(entry)} className="inline-flex items-center gap-1 text-xs text-[var(--life-accent)] disabled:opacity-50"><ImagePlus size={14}/>{imageBusyId === entry.id ? "正在生成…" : entry.imageMediaRef ? "重新生成场景图" : "生成场景图"}</button><button type="button" onClick={() => regenerateEntry(entry)} className="text-xs text-stone-500 hover:text-[var(--life-accent)]">重新生成这段</button><button type="button" onClick={() => deleteEntry(entry.id)} className="text-xs text-stone-400 hover:text-red-600">删除</button></div></div><div className="mt-3 border-l-2 border-[var(--life-accent)]/35 pl-3"><h3 className="font-serif text-base font-semibold text-stone-800">{entry.title || "生活片段"}</h3>{(entry.locationName || entry.people?.length) && <p className="mt-1 text-[11px] text-stone-500">{entry.locationName ? "地点：" + entry.locationName : ""}{entry.locationName && entry.people?.length ? " · " : ""}{entry.people?.length ? "人物：" + entry.people.map(person => renderUserNameMacro(person, userDisplayName)).join("、") : ""}</p>}<p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-stone-700">{renderUserNameMacro(entry.content, userDisplayName)}</p></div>{entry.imageMediaRef && (imageUrls[entry.id] ? <img src={imageUrls[entry.id]} alt={entry.characterName + "的生活场景图"} className="mt-3 max-h-[420px] w-full rounded-xl object-contain bg-stone-100"/> : <p className="mt-3 text-xs text-stone-400">正在读取图片…</p>)}</article>)}
+      {selectedEntries.map(entry => <article key={entry.id} className="rounded-2xl border border-stone-200/70 bg-white/85 p-4 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2"><div className="flex items-center gap-2 text-xs font-semibold text-[var(--life-accent)]"><BookOpen size={15}/>{entry.eventTime || (fmt(entry.fromAt) + " — " + fmt(entry.toAt))}{entry.sourceNote && <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-normal text-stone-500">{entry.sourceNote}</span>}</div><div className="flex items-center gap-3"><button type="button" disabled={imageBusyId === entry.id} onClick={() => void generateEntryImage(entry)} className="inline-flex items-center gap-1 text-xs text-[var(--life-accent)] disabled:opacity-50"><ImagePlus size={14}/>{imageBusyId === entry.id ? "正在生成…" : entry.imageMediaRef ? "重新生成场景图" : "生成场景图"}</button><button type="button" onClick={() => regenerateEntry(entry)} className="text-xs text-stone-500 hover:text-[var(--life-accent)]">重新生成这段</button><button type="button" onClick={() => deleteEntry(entry.id)} className="text-xs text-stone-400 hover:text-red-600">删除</button></div></div><div className="mt-3 border-l-2 border-[var(--life-accent)]/35 pl-3"><h3 className="font-serif text-base font-semibold text-stone-800">{entry.title || "生活片段"}</h3>{(entry.locationName || entry.people?.length) && <p className="mt-1 text-[11px] text-stone-500">{entry.locationName ? "地点：" + entry.locationName : ""}{entry.locationName && entry.people?.length ? " · " : ""}{entry.people?.length ? "人物：" + entry.people.map(person => renderUserNameMacro(person, userDisplayName)).join("、") : ""}</p>}<p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-stone-700">{renderUserNameMacro(stripSourceAnnotations(entry.content), userDisplayName)}</p></div>{entry.imageMediaRef && (imageUrls[entry.id] ? <img src={imageUrls[entry.id]} alt={entry.characterName + "的生活场景图"} className="mt-3 max-h-[420px] w-full rounded-xl object-contain bg-stone-100"/> : <p className="mt-3 text-xs text-stone-400">正在读取图片…</p>)}</article>)}
       {!selectedEntries.length && busyId !== selectedCharacter.id && <p className="rounded-2xl bg-white/70 p-5 text-sm text-stone-500">暂无记录</p>}
       <div className="flex flex-wrap gap-2"><button type="button" onClick={() => clearCharacter(selectedCharacter.id)} className="rounded-xl border border-red-100 bg-white px-3 py-2 text-xs text-red-600">清空该角色全部记录</button><button type="button" onClick={() => setSelectedId(null)} className="rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs text-stone-600">返回角色列表</button></div>
     </div>}
     {notice && <div role="status" className="rounded-xl border border-stone-200 bg-white/80 px-3 py-2 text-sm text-stone-600">{notice}<button type="button" onClick={() => setNotice("")} className="ml-2 text-stone-400">×</button></div>}
   </section>;
+}
+/**
+ * 把角色回合顺带产出的【当前现场描述】写进生活观察记录（同一次调用，零额外 token）。
+ * 由 life-engine-app 在场景回合提交时调用；去重靠场景+分钟级时间戳。
+ */
+export function appendLifeSceneDescriptionRecord(input: {
+  characterId: string;
+  characterName: string;
+  locationName: string;
+  sceneId: string;
+  description: string;
+}): void {
+  if (typeof window === "undefined") return;
+  const description = stripSourceAnnotations(String(input.description || "")).trim();
+  if (!description) return;
+  try {
+    void hydrateKvDb().then(() => {
+      const current = loadData();
+      const now = new Date().toISOString();
+      const minuteKey = "scene-desc:" + input.sceneId + ":" + now.slice(0, 16);
+      if (current.entries.some(entry => entry.id === minuteKey)) return;
+      const entry: ObservationEntry = {
+        id: minuteKey,
+        characterId: input.characterId,
+        characterName: input.characterName,
+        fromAt: now,
+        toAt: now,
+        createdAt: now,
+        title: "现场更新 · " + input.locationName,
+        eventTime: fmt(now),
+        locationName: input.locationName,
+        content: description,
+        sourceNote: "现场描述",
+      };
+      saveData({ ...current, entries: [...current.entries, entry] });
+    }).catch(() => { /* 观察记录是旁路收益，失败不打扰现场 */ });
+  } catch { /* best effort */ }
 }

@@ -825,6 +825,10 @@ function syncNativeBackgroundConfig(): void {
       usageStatsEnabled: isCapabilityEnabled(config, "usageStats"),
       usageSignalMinutes: config.appUsageSignalMinutes,
       usageOverrides: config.appUsageSignalOverrides,
+      batteryEnabled: isCapabilityEnabled(config, "battery"),
+      networkEnabled: isCapabilityEnabled(config, "network"),
+      batteryLowPercent: config.batteryLowPercent,
+      batteryStepPercent: config.batteryStepPercent,
       ...getNativeResumeTarget(),
     });
 }

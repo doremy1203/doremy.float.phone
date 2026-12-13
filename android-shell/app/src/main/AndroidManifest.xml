@@ -21,6 +21,11 @@
     <!-- 导出文件写公共「下载」目录：Android 10+ 走 MediaStore 免权限，仅 8/9 需要 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- 角色工具「手机本地音乐」：Android 13+ 读其他 App 的音频要 READ_MEDIA_AUDIO，
+         12 及以下用 READ_EXTERNAL_STORAGE（运行时由网页主动申请）。 -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
@@ -223,10 +228,30 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 用户主动开启的桌宠：specialUse 前台服务 + 系统级悬浮窗，独立于 WebView 生命周期。 -->
+        <service
+            android:name=".DualPetOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled persistent dual-pet overlay for Float Phone background continuity" />
+        </service>
+
         <!-- 每 15 分钟自检一次：厂商清后台后把推送长连接拉回来。 -->
         <receiver
             android:name=".PushWatchdogReceiver"
             android:exported="false" />
+
+        <!-- Visible, user-enabled event-driven battery/network monitoring. -->
+        <service
+            android:name=".NativeRealityRealtimeMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled real-time battery and network state automation for device rules" />
+        </service>
 
         <!-- Visible, user-enabled ambient-light automation; notification includes a stop action. -->
         <service
@@ -246,17 +271,45 @@
             <intent-filter>
                 <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
                 <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
+                <!-- Screen/keyguard broadcasts are registered dynamically too; these
+                     manifest entries are a fallback when accessibility is unavailable. -->
+                <action android:name="android.intent.action.SCREEN_ON" />
+                <action android:name="android.intent.action.SCREEN_OFF" />
+                <action android:name="android.intent.action.USER_PRESENT" />
+                <!-- Keep the legacy low-battery signal for users who do not run the
+                     native realtime monitor; it is suppressed below when they do. -->
                 <action android:name="android.intent.action.BATTERY_LOW" />
             </intent-filter>
         </receiver>
 
         <receiver
+            android:name=".PlayfulAppLockScheduleReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".NativeRealityScheduleReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
+            android:name=".NativeRealityStateMonitorReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
+            android:name=".NativeRealityDelayReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <!-- One-shot inexact alarms only store a due marker and show a user-visible reminder. -->
         <receiver
@@ -291,9 +344,8 @@
             android:exported="false"
             android:foregroundServiceType="specialUse" />
 
-        <!-- 媒体控制：持有「通知使用权」后才有资格读活跃媒体会话、直接控制播放。
-             它**不读任何通知内容**（onNotificationPosted 刻意不重写），存在的唯一
-             目的是让 MediaSessionManager 认这个调用方。 -->
+        <!-- 通知使用权：媒体控制 + 现实桥「收到通知」本地信号。
+             只有现实桥开启且配置了通知规则时才读取标题/正文；没有规则时不读内容。 -->
         <service
             android:name=".MediaControlListenerService"
             android:exported="false"

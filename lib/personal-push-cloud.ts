@@ -139,9 +139,9 @@ export function pushJobsFetch(init: RequestInit): Promise<Response> {
   // 站点接口用的是同一个账号 id，与壳订阅天然一致：任务落库 user_id=local_user，
   // 与壳订阅同库同键，push-generate 按 job.user_id 查订阅、发频道全都正确
   // （自部署下站点与个人云共用同一个 Supabase 项目，cron 会照常捞取）。
-  /* 熔断：连续 5 次失败后不再发请求，直接返回 503，调用方按失败处理 */
+  /* 退避：连续失败后短暂跳过请求，到点自动恢复；不会永久停止 */
   if (cloudBreakerPaused("push")) {
-    return Promise.resolve(new Response(JSON.stringify({ ok: false, error: "云端连续失败已暂停自动重试" }), {
+    return Promise.resolve(new Response(JSON.stringify({ ok: false, error: "云端连续失败，正在退避重试" }), {
       status: 503,
       headers: { "Content-Type": "application/json" },
     }));

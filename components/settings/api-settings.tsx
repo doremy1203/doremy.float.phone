@@ -445,6 +445,20 @@ export function ApiSettings() {
                                             />
                                         </div>
 
+                                        {config.preventEmptyGenerateRambling === true && (
+                                            <label className="ui-toggle-row mt-2 flex-col items-stretch">
+                                                <span className="menu-label font-medium">续写压制提示词</span>
+                                                <span className="menu-desc">用户没输入新消息点「生成」时追加的提示；留空用内置默认。也可以在预设里建 identifier 为 empty_generate_continuation 的条目来覆盖。</span>
+                                                <textarea
+                                                    value={config.emptyGenerateContinuationPrompt ?? ""}
+                                                    onChange={(e) => updateConfig(config.id, { emptyGenerateContinuationPrompt: e.target.value })}
+                                                    rows={4}
+                                                    placeholder="这是一次用户未输入新消息时点击“生成”的续写请求……"
+                                                    className="ui-textarea mt-1 w-full text-xs"
+                                                />
+                                            </label>
+                                        )}
+
                                     </>
                                 )
                             })()}

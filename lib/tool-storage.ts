@@ -6,6 +6,7 @@ import type {
     McpServerConfig,
     McpDiscoveredTool,
 } from "./settings-types";
+import { SEARCH_PROVIDERS, searchEndpoint, type SearchProviderId } from "./search-providers";
 import {
     findEnabledInternalSubToolDefinition,
     getEnabledInternalCapabilities,
@@ -517,7 +518,10 @@ export function getEnabledTools(appId?: string): EnabledTool[] {
                             : isScheduleWrite
                                 ? lifeSettings.enableScheduleChangeTool
                                 : false);
-                if (allowed) tools.push({ name: tool.name, description: tool.description, parameterSchema: tool.parameterSchema, source: "life", sourceId: capabilityId });
+                // Several life actions share one capability (all schedule actions
+                // map to life_schedule); keep sourceId unique per action or React
+                // list/select keys collide on the Reality Bridge page.
+                if (allowed) tools.push({ name: tool.name, description: tool.description, parameterSchema: tool.parameterSchema, source: "life", sourceId: `${capabilityId}:${toolId}` });
             }
         }
     }
@@ -706,16 +710,16 @@ function mergeBuiltinRestTool(existing: RestToolConfig | undefined, builtin: Res
     if (builtin.id !== "builtin_search") return merged;
 
     const fixedParams = { ...(builtin.fixedParams || {}), ...(existing.fixedParams || {}) };
-    // Existing installations with a saved key were using Tavily; preserve that setup.
-    // New installations default to DeepSeek Search.
+    // Existing installations with a saved key but no provider were using Tavily; preserve that setup.
+    // New installations default to DeepSeek Search. All other known providers are kept as-is.
     const storedProvider = existing.fixedParams?.provider;
-    const provider = storedProvider === "tavily" || storedProvider === "deepseek"
-        ? storedProvider
+    const provider: SearchProviderId = SEARCH_PROVIDERS.some(item => item.id === storedProvider)
+        ? storedProvider as SearchProviderId
         : (String(existing.fixedParams?.api_key || "").trim() ? "tavily" : "deepseek");
     return {
         ...merged,
-        endpoint: provider === "tavily" ? "https://api.tavily.com/search" : "https://api.deepseek.com/v1/tools/search",
-        method: "POST",
+        endpoint: searchEndpoint(provider, String(existing.fixedParams?.base_url || "")),
+        method: provider === "brave" || provider === "searxng" ? "GET" : "POST",
         directFetch: false,
         fixedParams: { ...fixedParams, provider },
     };

@@ -48,9 +48,9 @@ assert.equal(readOnlineChatForegroundLease(Date.now() + 91_000), null, "a stale 
 assert.equal(dispatchedEvents.length, 8, "every scene/chat lease mutation must notify the cloud snapshot scheduler");
 assert.ok(dispatchedEvents.every(type => type === LIFE_PRESENCE_LEASE_UPDATED_EVENT), "lease notifications must use the shared event");
 assert.match(proactive, /LIFE_PRESENCE_LEASE_UPDATED_EVENT, onScheduleChanged/);
-assert.match(proactive, /parsed\.cloudManaged === true && .*armed.*true/);
-assert.match(proactive, /if \(result\.ok\) \{\s*try \{ localStorage\.setItem\(ARM_META_PREFIX \+ trigger, JSON\.stringify\(\{ executeAt: executeAtMs, cloudManaged: true, armed: true \}\)\)/);
-const armHelper = proactive.slice(proactive.indexOf("function nextArmAt"), proactive.indexOf("const armedCache"));
-assert.doesNotMatch(armHelper, /localStorage\.setItem/, "the local arm marker must not be committed before the server acknowledges the job");
+assert.match(proactive, /LIFE_CLOUD_PROACTIVE_ENABLED/);
+assert.match(proactive, /cancelBailoutPrefix\("life-scene:"\)/);
+assert.doesNotMatch(proactive, /cloudManaged/, "the paused scheduler must not write cloud-owned arm markers");
+assert.doesNotMatch(proactive, /armLifeSceneProactiveBailout/, "the paused scheduler must not create new cloud life-scene jobs");
 
 console.log("Life scheduler coordinator tests passed.");

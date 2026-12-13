@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { ArrowUpRight, Check, ChevronRight, Inbox, Send, Shield, Sparkles, Pencil, Trash2, X, Save } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, Inbox, RotateCw, Send, Shield, Sparkles, Pencil, Trash2, X, Save } from "lucide-react";
 import { PageShell } from "@/components/ui/page-shell";
 import { loadCharacters } from "@/lib/character-storage";
 import {
   answerAnonymousQuestion, askAnonymousQuestion, loadAnonymousQa, updateAnonymousQuestion, deleteAnonymousQuestion,
+  generateRandomAnonymousQuestions,
   type AnonymousQaQuestion,
 } from "@/lib/anonymous-qa";
 import { requestAnonymousQuestionFromCharacter } from "@/lib/anonymous-qa-proactive";
@@ -105,6 +106,30 @@ export function AnonymousQaApp({ onClose }: { onClose: () => void }) {
     else setMessage(result.skipped === "already_running" ? "TA 正在处理另一件事，稍后再试。" : "没有触发成功，请检查角色和模型配置。");
   };
 
+  /** 「随机提问」按钮：一次调用生成 5 条路人匿名问题，写进公共提问箱。 */
+  const generateRandomBatch = async () => {
+    if (busy) return;
+    setBusy(true); setMessage("");
+    try {
+      const result = await generateRandomAnonymousQuestions(5);
+      if (result.created.length) {
+        setMessage("已随机生成 " + result.created.length + " 条匿名提问。");
+        notify("匿名提问箱已更新");
+        refresh();
+      } else {
+        const reasons: Record<string, string> = {
+          no_characters: "还没有角色，无法生成针对性提问。",
+          no_api: "没有可用的 API 配置。",
+          llm_failed: "模型调用失败，请重试。",
+          bad_json: "模型没有按格式返回，请重试。",
+        };
+        setMessage(reasons[result.skipped || ""] || "没有生成成功，请重试。");
+      }
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally { setBusy(false); }
+  };
+
   const rows = tab === "all" ? inbox : sent;
   return (
     <PageShell title="匿名提问箱" onBack={onClose} className="anonymous-qa-shell" headerClassName="anonymous-qa-header" headerStyle={{ background: "#f4f4f2", backgroundColor: "#f4f4f2", backgroundImage: "none", backdropFilter: "none", WebkitBackdropFilter: "none", zIndex: 50, isolation: "isolate" }}>
@@ -185,7 +210,11 @@ export function AnonymousQaApp({ onClose }: { onClose: () => void }) {
           <div className="aq-paper px-5">
             <div className="flex items-center justify-between py-4 border-b border-[#e8e8e4]">
               <div><div className="aq-kicker">{tab==="all"?"SHARED QUESTIONS":"MY QUESTIONS"}</div><div className="text-[17px] mt-1">{tab==="all"?"所有匿名问题":"你发起的问题"}</div></div>
-              <span className="text-[10px] text-[#999]">{rows.length.toString().padStart(2,"0")} LETTERS</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-[#999]">{rows.length.toString().padStart(2,"0")} LETTERS</span>
+                {/* 刷新图标 = 拉取列表 + 让角色互相匿名提问 5 条（一次模型调用）。 */}
+                <button type="button" onClick={() => { refresh(); void generateRandomBatch(); }} disabled={busy || !characters.length} aria-label="刷新并生成角色互问" title="刷新并生成 5 条角色互问" className="border border-[#bdbdb7] px-2.5 py-2 text-[#333] disabled:opacity-40"><RotateCw size={13} className={busy ? "animate-spin" : ""}/></button>
+              </div>
             </div>
             {rows.length===0 ? <div className="py-16 text-center"><div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-full border border-[#ddd] text-[#888]"><Inbox size={18}/></div><div className="text-[14px] text-[#555]">{tab==="all"?"提问箱暂时还没有问题":"你还没有发起过问题"}</div><div className="mt-2 text-[11px] text-[#999]">{tab==="all"?"新的问题会出现在这里，所有角色都能看到。":"想问的话，可以不必署名。"}</div></div> : rows.map(q=>{
               const target=characters.find(c=>c.id===q.targetId);

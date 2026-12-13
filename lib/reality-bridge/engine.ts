@@ -9,6 +9,7 @@ import {
   CHAT_REQUEST_REPLY_EVENT,
   createOrGetSession,
   loadChatContacts,
+  loadChatMessages,
   pushChatMessage,
   reindexSessionMessageOrdersByTime,
   type ChatMessage,
@@ -20,6 +21,7 @@ import { appendCustomAppTimelineEntry } from "../custom-app-storage";
 import { upsertCalendarScheduleItem } from "../calendar-storage";
 import { getWeekStartIso } from "../calendar-utils";
 import { sendBrowserNotification } from "../browser-notification";
+import { isShellEnvironment } from "../shell-detect";
 import { dispatchChatMessageNotice } from "../chat-notification-events";
 import { createShortcutCommand } from "../shortcut-command-client";
 import { runDeviceAction } from "../device-action";
@@ -36,6 +38,7 @@ import {
   getBridgeRuleLastRunAt,
   loadBridgeRules,
   loadBridgeFeed,
+  isNativeBridgeSynced,
   loadBridgeSettings,
   loadBridgeShortcutActions,
   markBridgeRuleRun,
@@ -48,6 +51,10 @@ import {
 } from "./delayed-queue";
 
 const BRIDGE_SOURCE = { id: "reality_bridge", name: "现实桥" };
+
+function ruleRequiresCloudAI(rule: BridgeRule): boolean {
+  return rule.process?.mode === "ai" || rule.actions.chat?.requestReply === true;
+}
 
 function fillTemplate(template: string, item: BridgeItem): string {
   return template
@@ -400,9 +407,14 @@ async function runActions(rule: BridgeRule, item: BridgeItem, text: string): Pro
       toolArgs[key] = typeof value === "string" ? fillTemplate(value, item) : value;
     }
     const toolName = actions.tool.name;
+    // 现实桥的原生应用锁规则使用稳定的桥接别名 startAppLock，
+    // 但通用工具执行器注册的真实内置子工具名是「锁应用」。
+    // 试跑与前台真实事件都必须经过同一个工具执行器，才能实际调用 Android 锁应用服务，
+    // 而不是把桥接别名直接丢给工具箱后得到「动作未找到」。
+    const executableToolName = toolName === "startAppLock" ? "锁应用" : toolName;
     try {
       const { executeToolCalls } = await import("../tool-executor");
-      const results = await executeToolCalls([{ name: toolName, args: toolArgs }], {
+      const results = await executeToolCalls([{ name: executableToolName, args: toolArgs }], {
         appId: "chat",
         sourceEngine: "chat",
         characterId: actions.tool.characterId || actions.chat?.characterId,
@@ -552,7 +564,7 @@ export async function syncNativeOfflineBridgeMessages(): Promise<number> {
   }).AndroidShell;
   if (!shell?.getPendingNativeRealityBridgeMessages || !shell.acknowledgeNativeRealityBridgeMessages) return 0;
 
-  let entries: Array<{ id?: string; characterId?: string; characterName?: string; body?: string; createdAt?: number | string }> = [];
+  let entries: Array<{ id?: string; characterId?: string; characterName?: string; body?: string; createdAt?: number | string; role?: string }> = [];
   try {
     const parsed: unknown = JSON.parse(shell.getPendingNativeRealityBridgeMessages());
     if (Array.isArray(parsed)) entries = parsed.filter(item => item && typeof item === "object") as typeof entries;
@@ -569,19 +581,36 @@ export async function syncNativeOfflineBridgeMessages(): Promise<number> {
       const session = ensureSession(characterId);
       const parsedTime = typeof entry.createdAt === "number" ? entry.createdAt : Date.parse(String(entry.createdAt || ""));
       const createdAt = new Date(Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : Date.now()).toISOString();
+      // The WebView replay may already have written the same signal as a system
+      // line. Do not add a second native offline assistant line for it.
+      const createdMs = Date.parse(createdAt);
+      const duplicateNotice = loadChatMessages(session.id).some(message =>
+        message.role === "system"
+        && String(message.content || "").trim() === body
+        && Math.abs((Date.parse(message.createdAt) || 0) - createdMs) < 5 * 60_000
+      );
+      if (duplicateNotice) {
+        acknowledged.push(id);
+        continue;
+      }
+      const role: ChatMessage["role"] = entry.role === "system" || entry.role === "user" ? entry.role : "assistant";
       const result = upsertImportedChatMessage({
-        id, sessionId: session.id, role: "assistant", content: body,
+        id, sessionId: session.id, role, content: body,
         status: "sent", createdAt, channel: "reality_bridge",
       });
       if (result.inserted) {
         reindexSessionMessageOrdersByTime(session.id);
         notifyChatUpdated(session.id);
-        const character = loadCharacters().find(item => item.id === characterId);
-        dispatchChatMessageNotice({
-          sessionId: session.id, body,
-          senderName: character?.name || String(entry.characterName || "角色"),
-          avatar: character?.avatar || null,
-        });
+        // A system/narration signal belongs in the chat timeline but must not be
+        // announced as a message sent by the character.
+        if (role !== "system") {
+          const character = loadCharacters().find(item => item.id === characterId);
+          dispatchChatMessageNotice({
+            sessionId: session.id, body,
+            senderName: character?.name || String(entry.characterName || "角色"),
+            avatar: character?.avatar || null,
+          });
+        }
         imported += 1;
       }
       acknowledged.push(id);
@@ -591,6 +620,129 @@ export async function syncNativeOfflineBridgeMessages(): Promise<number> {
   }
   if (acknowledged.length && !shell.acknowledgeNativeRealityBridgeMessages(JSON.stringify(acknowledged))) {
     console.warn("[现实桥] 原生队列确认失败；下次按消息 ID 幂等重试");
+  }
+  return imported;
+}
+
+/**
+ * Replay signals the native bridge captured while the page/cloud was not
+ * processing them (charging, battery, Wi-Fi, network switch, native usage).
+ * Only AI rules run here; non-AI actions were already executed natively.
+ * The native queue is acknowledged only after the rules have been processed,
+ * so a WebView restart cannot drop the character's reaction.
+ */
+export async function syncNativeRealityEvents(): Promise<number> {
+  if (typeof window === "undefined") return 0;
+  const shell = (window as Window & {
+    AndroidShell?: {
+      getPendingNativeRealityEvents?: () => string;
+      acknowledgeNativeRealityEvents?: (idsJson: string) => boolean;
+    };
+  }).AndroidShell;
+  if (!shell?.getPendingNativeRealityEvents || !shell.acknowledgeNativeRealityEvents) return 0;
+
+  let events: Array<{ id?: string; type?: string; payload?: string; createdAt?: number | string }> = [];
+  try {
+    const parsed: unknown = JSON.parse(shell.getPendingNativeRealityEvents());
+    if (Array.isArray(parsed)) events = parsed.filter(item => item && typeof item === "object") as typeof events;
+  } catch {
+    return 0;
+  }
+
+  const acknowledged: string[] = [];
+  let processed = 0;
+  for (const event of events) {
+    const id = String(event.id ?? "").trim();
+    const type = String(event.type ?? "").trim();
+    if (!id || !type) continue;
+    const parsedTime = typeof event.createdAt === "number" ? event.createdAt : Date.parse(String(event.createdAt || ""));
+    const createdAt = new Date(Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : Date.now()).toISOString();
+    try {
+      await processBridgeItem({
+        id,
+        type,
+        payload: String(event.payload ?? ""),
+        createdAt,
+      }, { onlyAI: true });
+      acknowledged.push(id);
+      processed += 1;
+    } catch (error) {
+      console.warn("[现实桥] 原生事件回放失败，将保留队列重试", id, error);
+    }
+  }
+  if (acknowledged.length && !shell.acknowledgeNativeRealityEvents(JSON.stringify(acknowledged))) {
+    console.warn("[现实桥] 原生事件队列确认失败；下次按事件 ID 重试");
+  }
+  return processed;
+}
+
+/**
+ * Import every native signal into the user-visible bridge feed.
+ *
+ * This is deliberately separate from rule execution: unmatched signals still
+ * belong in 「信号记录」, and matched signals show which rule/action handled them.
+ * It never writes chat by itself — only a rule action may do that.
+ */
+export async function syncNativeSignalFeed(): Promise<number> {
+  if (typeof window === "undefined") return 0;
+  const shell = (window as Window & {
+    AndroidShell?: {
+      getPendingNativeRealitySignals?: () => string;
+      acknowledgeNativeRealitySignals?: (idsJson: string) => boolean;
+    };
+  }).AndroidShell;
+  if (!shell?.getPendingNativeRealitySignals || !shell.acknowledgeNativeRealitySignals) return 0;
+
+  let events: Array<{
+    id?: string;
+    type?: string;
+    payload?: string;
+    createdAt?: number | string;
+    rules?: unknown;
+    actions?: unknown;
+  }> = [];
+  try {
+    const parsed: unknown = JSON.parse(shell.getPendingNativeRealitySignals());
+    if (Array.isArray(parsed)) events = parsed.filter(item => item && typeof item === "object") as typeof events;
+  } catch {
+    return 0;
+  }
+
+  const acknowledged: string[] = [];
+  const existingIds = new Set(loadBridgeFeed().map(entry => entry.id));
+  let imported = 0;
+  for (const event of events) {
+    const id = String(event.id ?? "").trim();
+    const type = String(event.type ?? "").trim();
+    if (!id || !type) continue;
+    if (existingIds.has(id)) {
+      acknowledged.push(id);
+      continue;
+    }
+    // Older native queues did not include rule/action metadata. Drop those stale
+    // boot-time events instead of flooding the feed on the first upgrade.
+    if (!Array.isArray(event.rules) && !Array.isArray(event.actions)) {
+      acknowledged.push(id);
+      continue;
+    }
+    const parsedTime = typeof event.createdAt === "number" ? event.createdAt : Date.parse(String(event.createdAt || ""));
+    const receivedAt = new Date(Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : Date.now()).toISOString();
+    const rules = Array.isArray(event.rules) ? event.rules.map(String).filter(Boolean) : [];
+    const actions = Array.isArray(event.actions) ? event.actions.map(String).filter(Boolean) : [];
+    appendBridgeFeed({
+      id,
+      type,
+      payload: String(event.payload ?? "").slice(0, 2000),
+      rules,
+      actions,
+      receivedAt,
+    });
+    existingIds.add(id);
+    acknowledged.push(id);
+    imported += 1;
+  }
+  if (acknowledged.length && !shell.acknowledgeNativeRealitySignals(JSON.stringify(acknowledged))) {
+    console.warn("[现实桥] 信号记录确认失败；下次按事件 ID 重试");
   }
   return imported;
 }
@@ -605,11 +757,17 @@ function matchesPayloadFilter(filter: string | undefined, payload: string): bool
 }
 
 /** 处理一条收件箱数据：匹配规则 → 加工 → 执行动作 → 记录流水。 */
-export async function processBridgeItem(item: BridgeItem): Promise<BridgeFeedEntry> {
+export async function processBridgeItem(
+  item: BridgeItem,
+  options?: { onlyAI?: boolean },
+): Promise<BridgeFeedEntry> {
   // 定时规则不参与信号匹配：它们由 runDueScheduledRules() 直接触发，
   // 若混进来，任何一条信号都会把它们捎带着跑一遍。
   const rules = loadBridgeRules().filter(rule => {
     if (!rule.enabled || rule.schedule) return false;
+    // Events replayed from the native bridge already had their non-AI actions
+    // executed natively; only run the AI rules here so locks/torches do not run twice.
+    if (options?.onlyAI && !ruleRequiresCloudAI(rule)) return false;
     if (rule.matchType !== "*" && rule.matchType !== item.type) return false;
     return matchesPayloadFilter(rule.payloadFilter, item.payload);
   });
@@ -635,8 +793,25 @@ export async function processBridgeItem(item: BridgeItem): Promise<BridgeFeedEnt
       if (text !== item.payload) entry.processed = text.slice(0, 2000);
       const delay = Math.max(0, Number(rule.delayMinutes) || 0);
       if (delay > 0) {
-        // 延迟执行：加工结果先存起来，到点直接用它，不再加工一次
-        // （否则「AI 先处理」会在延迟前后各跑一遍模型，结果还可能不一样）。
+        // Android 壳把不需要 AI 的延迟规则交给原生 AlarmManager；
+        // AI 规则仍保留 Web/云端加工结果队列，避免在本机重新生成模型文本。
+        if (isShellEnvironment() && !ruleRequiresCloudAI(rule)) {
+          const shell = (window as Window & {
+            AndroidShell?: {
+              scheduleNativeRealityDelay?: (
+                ruleId: string, type: string, payload: string, eventId: string, dueAt: number,
+              ) => boolean;
+            };
+          }).AndroidShell;
+          const nativeQueued = shell?.scheduleNativeRealityDelay?.(
+            rule.id, item.type, item.payload, item.id, 0,
+          ) === true;
+          if (nativeQueued) {
+            entry.actions.push(`${delay} 分钟后由 Android 原生执行（已排队）`);
+            continue;
+          }
+        }
+        // 浏览器/PWA 或 AI 规则：加工结果先存起来，到点直接用它，不再加工一次。
         const task = enqueueDelayedTask({
           ruleId: rule.id,
           ruleName: rule.name,
@@ -665,6 +840,43 @@ export async function processBridgeItem(item: BridgeItem): Promise<BridgeFeedEnt
   if (rules.length === 0 && entry.actions.length === 0) entry.actions.push("仅存档（无匹配规则）");
   appendBridgeFeed(entry);
   return entry;
+}
+
+/**
+ * Android 壳启动后，把旧版本遗留在 IndexedDB 的纯本地延迟任务迁移到 AlarmManager。
+ * 已经过期的任务留给网页调度器立即补跑，AI 任务也留在原有队列中。
+ */
+export function migrateNativeDelayedTasks(): number {
+  if (!isShellEnvironment() || typeof window === "undefined") return 0;
+  const shell = (window as Window & {
+    AndroidShell?: {
+      scheduleNativeRealityDelay?: (
+        ruleId: string, type: string, payload: string, eventId: string, dueAt: number,
+      ) => boolean;
+    };
+  }).AndroidShell;
+  if (!shell?.scheduleNativeRealityDelay) return 0;
+
+  const tasks = loadDelayedTasks();
+  if (tasks.length === 0) return 0;
+  const rules = loadBridgeRules();
+  const now = Date.now();
+  const keep: typeof tasks = [];
+  let migrated = 0;
+  for (const task of tasks) {
+    const rule = rules.find(item => item.id === task.ruleId && item.enabled);
+    if (!rule || ruleRequiresCloudAI(rule) || task.dueAt <= now) {
+      keep.push(task);
+      continue;
+    }
+    const ok = shell.scheduleNativeRealityDelay(
+      rule.id, task.item.type, task.item.payload, task.id, task.dueAt,
+    ) === true;
+    if (ok) migrated += 1;
+    else keep.push(task);
+  }
+  if (migrated > 0) saveDelayedTasks(keep);
+  return migrated;
 }
 
 /**
@@ -778,7 +990,12 @@ function isScheduleDue(
  * @returns 本次真正触发的规则数（调度器据此决定要不要刷新界面）
  */
 export async function runDueScheduledRules(): Promise<number> {
-  const rules = loadBridgeRules().filter(rule => rule.enabled && rule.schedule);
+  // Android 本机只有在确实同步过规则后才接管不需要 AI 的定时规则；否则
+  // WebView 和 AlarmManager 都不执行，升级后没打开过现实桥页面的用户会静默丢闹钟。
+  const nativeOwnsLocalSchedules = isShellEnvironment() && isNativeBridgeSynced();
+  const rules = loadBridgeRules().filter(rule =>
+    rule.enabled && rule.schedule && (!nativeOwnsLocalSchedules || ruleRequiresCloudAI(rule))
+  );
   if (rules.length === 0) return 0;
 
   let fired = 0;

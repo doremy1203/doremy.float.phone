@@ -792,7 +792,7 @@ class CheckInService : Service() {
         val userInitiated = source == SOURCE_USER
         // 收件人只在「你自己点的」这条路上有意义：角色查岗的收件人就是它本人，
         // 传进来的 name/characterId 已经是答案。
-        val shareName = if (userInitiated) prepareShareTargets() else ""
+        val shareName = if (userInitiated) prepareShareTargets(characterId) else ""
         val who = if (userInitiated) (shareName.ifBlank { "选一个" }) else name.ifBlank { "TA" }
         titleView?.text = if (userInitiated) "发给 $who 看看" else "$who 想看看你在干嘛…"
         // 文案随来源变，但两条路走的是同一套预览与审批——用户看到的行为完全一致。
@@ -837,9 +837,13 @@ class CheckInService : Service() {
      *   ③ 清单空（网页从没推过）→ 不显示行，也不静默失败，如实记下原因，
      *      由网页侧在补发时给出「还没有可选角色」的提示。
      *
+     * @param preferredId 桌宠「单击我的小人 → 发截图和消息」带进来的角色。
+     *   它和悬浮球不同：用户点的是**某一个角色的桌宠**，收件人已经表达清楚了，
+     *   不该再让他从胶囊里选一次。只在清单里确实有这个人时锁定；否则仍走
+     *   原来的默认角色 / 手动选择，避免把图发给一个网页并不认识的角色。
      * @return 锁定的收件人名（空 = 还没定，需要用户点一下）
      */
-    private fun prepareShareTargets(): String {
+    private fun prepareShareTargets(preferredId: String = ""): String {
         val (list, defaultId) = parseShareTargets(this)
         selectedTargetId = ""
         lastTargetReason = ""
@@ -851,6 +855,13 @@ class CheckInService : Service() {
             row.visibility = View.GONE
             lastTargetReason = "没有可选的收件人（网页还没推送角色清单）"
             return ""
+        }
+
+        val preferredName = list.firstOrNull { it.first == preferredId }?.second.orEmpty()
+        if (preferredName.isNotEmpty()) {
+            selectedTargetId = preferredId
+            row.visibility = View.GONE
+            return preferredName
         }
 
         val defaultName = list.firstOrNull { it.first == defaultId }?.second.orEmpty()

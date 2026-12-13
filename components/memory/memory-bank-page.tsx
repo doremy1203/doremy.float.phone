@@ -140,6 +140,14 @@ function MemorySettingsSliderItem({
     step: number;
     onChange: (value: number) => void;
 }) {
+    const [draft, setDraft] = useState<string | null>(null);
+    const commitDraft = () => {
+        if (draft === null) return;
+        const parsed = Number(draft);
+        // 数值输入只做范围钳制，不按滑块步长吸附；否则用户输入的值会被悄悄改成别的数，看起来像“没生效”。
+        if (Number.isFinite(parsed)) onChange(Math.max(min, Math.min(max, Math.round(parsed))));
+        setDraft(null);
+    };
     return (
         <div className="menu-item memory-slider-item">
             <div className="memory-slider-header">
@@ -148,7 +156,19 @@ function MemorySettingsSliderItem({
                     <span className="menu-label">{label}</span>
                     <span className="menu-desc">{desc}</span>
                 </div>
-                <span className="ui-slider-value memory-slider-current">{value}</span>
+                <input
+                    type="number"
+                    inputMode="numeric"
+                    min={min}
+                    max={max}
+                    step={step}
+                    value={draft ?? value}
+                    onChange={e => setDraft(e.target.value)}
+                    onBlur={commitDraft}
+                    onKeyDown={e => { if (e.key === "Enter") commitDraft(); }}
+                    aria-label={label + "数值输入"}
+                    className="memory-slider-current w-16 rounded-lg border border-stone-200 bg-white px-2 py-1 text-center text-xs text-stone-700"
+                />
             </div>
             <input
                 type="range"

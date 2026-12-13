@@ -49,3 +49,19 @@
   --font-size-lg: 17px;  --font-size-xl: 20px;
   --font-size-2xl: 24px; --font-size-3xl: 30px;
 }
+
+/* Kill Netlify Ad */
+iframe[src*="netlify"],
+iframe#nl-badge-frame,
+iframe#nl-hud-frame,
+iframe[title="Powered by Netlify"],
+div[id*="netlify"],
+div[class*="netlify"],
+#netlify-drawer-container,
+netlify-drawer {
+  display: none !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  z-index: -9999 !important;
+}

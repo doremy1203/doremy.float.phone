@@ -3,18 +3,17 @@ package app.floatphone.shell
 import android.content.ComponentName
 import android.content.Context
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 
 /**
- * 一个「什么都不做」的通知监听服务。
+ * 通知使用权服务：媒体控制 + 本地现实桥通知信号。
  *
- * 为什么需要它：Android 只允许两类应用读取活跃媒体会话（MediaSessionManager.getActiveSessions）——
- * 系统签名的应用，和持有「通知使用权」的应用。拿到活跃会话之后才能：
- *   · 通过 MediaController 直接下发播放/暂停，比盲发媒体按键可靠得多；
- *   · 读回当前播放状态，确认指令到底有没有生效。
+ * 媒体控制侧：Android 只允许系统签名应用或持有「通知使用权」的应用读取活跃媒体会话
+ * （MediaSessionManager.getActiveSessions）。拿到会话后才能可靠地下发播放/暂停，
+ * 并读回播放状态。
  *
- * 它**不读任何通知内容**：onNotificationPosted / onNotificationRemoved 都刻意不重写，
- * 系统推送来的通知正文在这里从头到尾没有被碰过。存在的唯一目的，是让
- * MediaSessionManager 认这个调用方有资格。
+ * 现实桥侧：只有现实桥总开关开启，且至少一条启用规则匹配「收到通知」或「*」时，
+ * 才解析通知标题/正文并交给原生规则；内容默认不上传云端。没有匹配规则时完全不读正文。
  */
 class MediaControlListenerService : NotificationListenerService() {
 
@@ -32,6 +31,11 @@ class MediaControlListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         instance = this
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        // 只有用户开启现实桥并配置了通知规则时，才会读取通知正文。
+        RealityNotificationBridge.onNotificationPosted(this, sbn)
     }
 
     override fun onListenerDisconnected() {

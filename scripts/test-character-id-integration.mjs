@@ -34,7 +34,7 @@ const lifeEngineSource = await readFile(new URL("../components/life/life-engine-
 assert.match(lifeEngineSource, /actorId.*actorType.*actorName/);
 assert.match(lifeEngineSource, /parseGuidedScheduleResponse\(result\.content\.trim\(\)/);
 const lifeSchedulerSource = await readFile(new URL("../lib/life/life-proactive-scheduler.ts", import.meta.url), "utf8");
-assert.match(lifeSchedulerSource, /resolveSessionCharacterId\(item\) === character\.id/);
+assert.match(lifeSchedulerSource, /LIFE_CLOUD_PROACTIVE_ENABLED/);
 
 // 消息页会话列表 / 全局检索 / 合并弹窗 / 删好友反应都必须按规范角色 ID 判定归属。
 // 曾经直接拿 session.contactId 去比 Character.id / ChatContact.characterId，

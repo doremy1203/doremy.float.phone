@@ -241,114 +241,125 @@
           "visibility": "shared",
           "handler": "makeAppt"
         },
-      {
-        "id": "invite-sleep",
-        "name": "邀我一起睡",
-        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠）。会写进 APP 的邀请记录并给他发一条通知；他打开 APP 就能一键躺下，你会说一句哄他入睡的话。",
-        "parameterSchema": {
-          "type": "object",
-          "properties": {
-            "mode": {
-              "type": "string",
-              "description": "小憩 / 午睡 / 长睡眠，默认午睡"
-            },
-            "minutes": {
-              "type": "number",
-              "description": "计划睡多久（分钟），0 表示不定时"
-            },
-            "note": {
-              "type": "string",
-              "description": "你想对他说的一句话"
-            }
-          }
-        },
-        "visibility": "shared",
-        "handler": "inviteSleep"
-      },
-      {
-        "id": "focus-unlock",
-        "name": "解除看守锁",
-        "description": "当用户明确要求关掉专注/看守锁、他被锁得没法用手机，或继续锁下去会伤害他时调用。会结束当前专注并立即解除看守锁、恢复勿扰，历史记录保留；不要因为用户只是抱怨累就擅自解锁。",
-        "parameterSchema": {
-          "type": "object",
-          "properties": {
-            "reason": {
-              "type": "string",
-              "description": "为什么现在要解除，例如身体不舒服、紧急用机"
-            }
-          }
-        },
-        "visibility": "shared",
-        "handler": "focusUnlock"
-      },
-      {
-        "id": "pass-verdict",
-        "name": "判定通行证查岗",
-        "description": "当角色收到白名单通行证查岗的屏幕截图后调用：判断用户是在学习/查资料还是在玩。合规传 verdict=pass；违规、用户拒绝给看或超时未交传 verdict=violation。app 传通行证对应的应用名（如 DeepSeek）。会立即更新通行证状态和信任分：pass +2，violation 收回通行证并 -10。",
-        "parameterSchema": {
-          "type": "object",
-          "properties": {
-            "app": {
-              "type": "string",
-              "description": "通行证对应的应用名，例如 DeepSeek"
-            },
-            "verdict": {
-              "type": "string",
-              "enum": ["pass", "violation"],
-              "description": "pass=合规；violation=违规或没交自证"
-            },
-            "reason": {
-              "type": "string",
-              "description": "一句判断理由，会写进 timeline"
+        {
+          "id": "invite-sleep",
+          "name": "邀我一起睡",
+          "description": "主动邀请用户一起睡（小憩/午睡/长睡眠），可选指定开始时间（HH:MM，今天已过则排到明天）。会写进邀请记录并通知他；他答应后：没带时间一键躺下，带了时间到点自动开始（需 APP 在线）。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "description": "小憩 / 午睡 / 长睡眠，默认午睡"
+              },
+              "minutes": {
+                "type": "number",
+                "description": "计划睡多久（分钟），0 表示不定时"
+              },
+              "note": {
+                "type": "string",
+                "description": "你想对他说的一句话"
+              },
+              "time": {
+                "type": "string",
+                "description": "可选开始时间 HH:MM（24 小时制）；今天已过则排到明天。带上后用户答应即预约，到点自动开始（需 APP 在线）"
+              }
             }
           },
-          "required": ["verdict"]
+          "visibility": "shared",
+          "handler": "inviteSleep"
         },
-        "visibility": "shared",
-        "handler": "passVerdict"
-      },
-      {
-        "id": "reveal-app-lock-password",
-        "name": "问应用锁密码",
-        "description": "当角色自己用「锁住一个应用」锁了用户的某个应用，而用户来求密码时调用。只有当前好感度达到设定阈值才会返回密码；没到阈值会返回「还不肯告诉你」，角色应继续逗他而不是编造密码。锁页、设置页和通知里都不会显示这个密码。",
-        "parameterSchema": {
-          "type": "object",
-          "properties": {}
-        },
-        "visibility": "shared",
-        "handler": "revealAppLockPassword"
-      },
-      {
-        "id": "start-app-lock",
-        "name": "锁住一个应用",
-        "description": "角色主动锁住用户手机上的单个应用。app 传应用显示名或包名；可选 durationMinutes（分钟，默认 30，最多 360）。锁页展示角色留言，并提供返回对应私聊的入口；用户可申请 1-5 分钟临时通行，或输入角色通过工具告知的密码解锁。密码由系统生成且不会直接显示，角色可在好感度达到阈值后用「问应用锁密码」决定是否告知。系统关键应用会被代码层拒绝。",
-        "parameterSchema": {
-          "type": "object",
-          "properties": {
-            "app": {
-              "type": "string",
-              "description": "要锁的应用显示名或包名，例如 抖音 / com.ss.android.ugc.aweme"
-            },
-            "threshold": {
-              "type": "number",
-              "description": "告诉密码所需的好感度阈值 0-100，不填用用户当前设置"
-            },
-            "durationMinutes": {
-              "type": "number",
-              "description": "锁定时长（分钟），默认 30，最多 360，到期自动解除"
-            },
-            "style": {
-              "type": "object",
-              "description": "可选角色锁页主题与留言：title/subtitle/message/showAvatar/showTitle/showSubtitle/background/avatar。留言应贴合角色个性与当下情境，避免统一台词和「表现好就奖励」等生硬奖惩话术"
+        {
+          "id": "focus-unlock",
+          "name": "解除看守锁",
+          "description": "当用户明确要求关掉专注/看守锁、他被锁得没法用手机，或继续锁下去会伤害他时调用。会结束当前专注并立即解除看守锁、恢复勿扰，历史记录保留；不要因为用户只是抱怨累就擅自解锁。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "description": "为什么现在要解除，例如身体不舒服、紧急用机"
+              }
             }
           },
-          "required": ["app"]
+          "visibility": "shared",
+          "handler": "focusUnlock"
         },
-        "visibility": "shared",
-        "handler": "startAppLock"
-      }
-    ]
-  },
+        {
+          "id": "pass-verdict",
+          "name": "判定通行证查岗",
+          "description": "当角色收到白名单通行证查岗的屏幕截图后调用：判断用户是在学习/查资料还是在玩。合规传 verdict=pass；违规、用户拒绝给看或超时未交传 verdict=violation。app 传通行证对应的应用名（如 DeepSeek）。会立即更新通行证状态和信任分：pass +2，violation 收回通行证并 -10。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {
+              "app": {
+                "type": "string",
+                "description": "通行证对应的应用名，例如 DeepSeek"
+              },
+              "verdict": {
+                "type": "string",
+                "enum": [
+                  "pass",
+                  "violation"
+                ],
+                "description": "pass=合规；violation=违规或没交自证"
+              },
+              "reason": {
+                "type": "string",
+                "description": "一句判断理由，会写进 timeline"
+              }
+            },
+            "required": [
+              "verdict"
+            ]
+          },
+          "visibility": "shared",
+          "handler": "passVerdict"
+        },
+        {
+          "id": "reveal-app-lock-password",
+          "name": "问应用锁密码",
+          "description": "当角色自己用「锁住一个应用」锁了用户的某个应用，而用户来求密码时调用。只有当前好感度达到设定阈值才会返回密码；没到阈值会返回「还不肯告诉你」，角色应继续逗他而不是编造密码。锁页、设置页和通知里都不会显示这个密码。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {}
+          },
+          "visibility": "shared",
+          "handler": "revealAppLockPassword"
+        },
+        {
+          "id": "start-app-lock",
+          "name": "锁住一个应用",
+          "description": "角色主动锁住用户手机上的单个应用。app 传应用显示名或包名；可选 durationMinutes（分钟，默认 30，最多 360）。锁页展示角色留言，并提供返回对应私聊的入口；用户可申请 1-5 分钟临时通行，或输入角色通过工具告知的密码解锁。密码由系统生成且不会直接显示，角色可在好感度达到阈值后用「问应用锁密码」决定是否告知。系统关键应用会被代码层拒绝。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {
+              "app": {
+                "type": "string",
+                "description": "要锁的应用显示名或包名，例如 抖音 / com.ss.android.ugc.aweme"
+              },
+              "threshold": {
+                "type": "number",
+                "description": "告诉密码所需的好感度阈值 0-100，不填用用户当前设置"
+              },
+              "durationMinutes": {
+                "type": "number",
+                "description": "锁定时长（分钟），默认 30，最多 360，到期自动解除"
+              },
+              "style": {
+                "type": "object",
+                "description": "可选角色锁页主题与留言：title/subtitle/message/showAvatar/showTitle/showSubtitle/background/avatar。留言应贴合角色个性与当下情境，避免统一台词和「表现好就奖励」等生硬奖惩话术"
+              }
+            },
+            "required": [
+              "app"
+            ]
+          },
+          "visibility": "shared",
+          "handler": "startAppLock"
+        }
+      ]
+    },
     "tools": [
       {
         "id": "focus-stats",
@@ -444,21 +455,30 @@
       {
         "id": "invite-sleep",
         "name": "邀我一起睡",
-        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠）。会写进 APP 的邀请记录并给他发一条通知；他打开 APP 就能一键躺下，你会说一句哄他入睡的话。",
+        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠），可选指定开始时间（HH:MM，今天已过则排到明天）。会写进邀请记录并通知他；他答应后：没带时间一键躺下，带了时间到点自动开始（需 APP 在线）。",
         "parameterSchema": {
           "type": "object",
           "properties": {
             "mode": {
               "type": "string",
-              "description": "小憩 / 午睡 / 长睡眠，默认午睡"
+              "enum": [
+                "小憩",
+                "午睡",
+                "长睡眠"
+              ],
+              "description": "睡法"
             },
             "minutes": {
               "type": "number",
-              "description": "计划睡多久（分钟），0 表示不定时"
+              "description": "时长分钟数，默认 30"
             },
             "note": {
               "type": "string",
-              "description": "你想对他说的一句话"
+              "description": "想说的话（可选）"
+            },
+            "time": {
+              "type": "string",
+              "description": "可选开始时间 HH:MM；今天已过自动排到明天。带了时间他答应后到点自动开始"
             }
           }
         },
@@ -494,7 +514,10 @@
             },
             "verdict": {
               "type": "string",
-              "enum": ["pass", "violation"],
+              "enum": [
+                "pass",
+                "violation"
+              ],
               "description": "pass=合规；violation=违规或没交自证"
             },
             "reason": {
@@ -502,7 +525,9 @@
               "description": "一句判断理由，会写进 timeline"
             }
           },
-          "required": ["verdict"]
+          "required": [
+            "verdict"
+          ]
         },
         "visibility": "shared",
         "handler": "passVerdict"
@@ -534,7 +559,9 @@
               "description": "告诉密码所需的好感度阈值 0-100，不填用用户当前设置"
             }
           },
-          "required": ["app"]
+          "required": [
+            "app"
+          ]
         },
         "visibility": "shared",
         "handler": "startAppLock"
@@ -837,21 +864,30 @@
       {
         "id": "invite-sleep",
         "name": "邀我一起睡",
-        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠）。会写进 APP 的邀请记录并给他发一条通知；他打开 APP 就能一键躺下，你会说一句哄他入睡的话。",
+        "description": "主动邀请用户一起睡（小憩/午睡/长睡眠），可选指定开始时间（HH:MM，今天已过则排到明天）。会写进邀请记录并通知他；他答应后：没带时间一键躺下，带了时间到点自动开始（需 APP 在线）。",
         "parameterSchema": {
           "type": "object",
           "properties": {
             "mode": {
               "type": "string",
-              "description": "小憩 / 午睡 / 长睡眠，默认午睡"
+              "enum": [
+                "小憩",
+                "午睡",
+                "长睡眠"
+              ],
+              "description": "睡法"
             },
             "minutes": {
               "type": "number",
-              "description": "计划睡多久（分钟），0 表示不定时"
+              "description": "时长分钟数，默认 30"
             },
             "note": {
               "type": "string",
-              "description": "你想对他说的一句话"
+              "description": "想说的话（可选）"
+            },
+            "time": {
+              "type": "string",
+              "description": "可选开始时间 HH:MM；今天已过自动排到明天。带了时间他答应后到点自动开始"
             }
           }
         },
