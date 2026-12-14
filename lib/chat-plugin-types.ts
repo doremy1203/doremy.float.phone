@@ -246,6 +246,15 @@ export type ChatPluginContext = {
         sessions: {
             list(): ChatSession[];
             get(id: string): ChatSession | null;
+            /**
+             * 私聊会话 → 规范 Character.id。
+             *
+             * **需要角色时必须用这个，不要自己拿 session.contactId 去 characters.get()。**
+             * 历史会话的 contactId 存的是 ChatContact.id（contact_...），直接当角色 ID
+             * 查会查不到，于是插件报「找不到本聊天的人设」——即使这个会话确实有角色。
+             * 群聊、以及解析不出唯一角色时返回 null。
+             */
+            resolveCharacterId(sessionId: string): string | null;
         };
         contacts: { list(): ChatContact[] };
         characters: {

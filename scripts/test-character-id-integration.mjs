@@ -36,6 +36,50 @@ assert.match(lifeEngineSource, /parseGuidedScheduleResponse\(result\.content\.tr
 const lifeSchedulerSource = await readFile(new URL("../lib/life/life-proactive-scheduler.ts", import.meta.url), "utf8");
 assert.match(lifeSchedulerSource, /LIFE_CLOUD_PROACTIVE_ENABLED/);
 
+// 消息页会话列表 / 全局检索 / 合并弹窗 / 删好友反应都必须按规范角色 ID 判定归属。
+// 曾经直接拿 session.contactId 去比 Character.id / ChatContact.characterId，
+// contactId 存 contact_... 的老私聊会被整批判成「非好友」，消息页只剩内置小卷。
+const messageListSource = await readFile(new URL("../components/chat/chat-message-list.tsx", import.meta.url), "utf8");
+assert.doesNotMatch(messageListSource, /contactIds\.has\(s\.contactId\)/,
+  "private session list filtering must not compare a raw contactId against character IDs");
+assert.match(messageListSource, /resolveListCharacterId\(s\)/,
+  "private session list filtering must resolve the canonical character ID first");
+const settingsPanelSource = await readFile(new URL("../components/chat/chat-settings-panel.tsx", import.meta.url), "utf8");
+assert.doesNotMatch(settingsPanelSource, /removeChatContact\(session\.contactId\)/,
+  "deleting a friend must pass the canonical character ID, otherwise the contact is never removed");
+const historySearchSource = await readFile(new URL("../components/chat/chat-history-search.tsx", import.meta.url), "utf8");
+assert.match(historySearchSource, /resolveSessionCharacterId\(session\)/,
+  "chat history search must resolve canonical character IDs for session names");
+const mergeSource = await readFile(new URL("../lib/chat-session-merge.ts", import.meta.url), "utf8");
+assert.match(mergeSource, /resolveSessionCharacterId\(session\) \|\| session\.contactId/,
+  "duplicate-session detection must group private sessions by canonical character ID");
+
+// 截屏查岗（主动查岗 + 角色在聊天里请求看屏幕）也要按规范角色 ID 找会话。
+// 曾经直接拿 session.contactId === characterId 比较，老私聊的 contactId 是 contact_...，
+// 于是「现在试一次」对所有角色都报「还没有和这个角色的聊天」，哪怕已经聊过。
+const checkinEngineSource = await readFile(new URL("../lib/screenshot/checkin-engine.ts", import.meta.url), "utf8");
+assert.doesNotMatch(checkinEngineSource, /session\.contactId === characterId/,
+  "check-in session lookup must not compare a raw contactId against a character ID");
+assert.match(checkinEngineSource, /resolveSessionCharacterId\(session\) === characterId/,
+  "check-in session lookup must resolve the canonical character ID first");
+
+// 聊天插件从会话取角色时宿主必须给规范 ID：插件拿到的 session.contactId 是 contact_...，
+// 自己拿去 characters.get() 会落空（实报：「梦外之页」报「找不到本聊天的人设」）。
+// 契约层要声明该 API，运行时要用 resolveSessionCharacterId 实现，文档要写明必须用它。
+const pluginTypesSource = await readFile(new URL("../lib/chat-plugin-types.ts", import.meta.url), "utf8");
+assert.match(pluginTypesSource, /resolveCharacterId\(sessionId: string\): string \| null/,
+  "plugin ctx.data.sessions must expose a canonical character ID resolver");
+const pluginRuntimeSource = await readFile(new URL("../lib/chat-plugin-runtime.ts", import.meta.url), "utf8");
+assert.match(pluginRuntimeSource, /resolveCharacterId: \(sessionId\) => \{[\s\S]{0,240}?resolveSessionCharacterId\(session\)/,
+  "plugin ctx resolver must be implemented via resolveSessionCharacterId");
+// 插件普遍会把 session.contactId 直接丢给 characters.get()，宿主必须兜底，
+// 否则已安装的插件（如「梦外之页」）会报「找不到本聊天的人设」。
+assert.match(pluginRuntimeSource, /loadChatContacts\(\)\.find\(c => c\.id === id\)/,
+  "ctx.data.characters.get must fall back to resolving a ChatContact id");
+const pluginDocsSource = await readFile(new URL("../lib/chat-plugin-docs.ts", import.meta.url), "utf8");
+assert.match(pluginDocsSource, /sessions\.resolveCharacterId\(sessionId\)/,
+  "plugin docs must tell authors to resolve the canonical character ID");
+
 
 
 // Exercise the actual chat-storage hydration/migration path with an in-memory

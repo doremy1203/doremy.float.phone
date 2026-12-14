@@ -1054,7 +1054,13 @@
 }
 
 /* 窄屏统一采用流式尺寸，不为单一设计稿宽度建立专用断点。 */
-@media (hover: none) {
+/* 只按宽度判断手机形态：部分安卓 WebView（华为自带浏览器、夸克、APK 内
+   WebView）会把 hover/pointer 上报成 hover:hover、pointer:fine，用
+   @media (hover: none) 或附带 hover/pointer 条件会导致整段窄屏布局不匹配，
+   整块画面比屏幕大、可上下左右拖动、四周白边、键盘跑到屏外。
+   实测相关设备视口宽度为 372/373，宽度条件成立。桌面端视口宽度远超
+   500px，本断点不会命中，桌面端行为不变。 */
+@media (max-width: 500px) {
   .icon-grid,
   .dock {
     --slot-size: clamp(48px, calc((100vw - 96px) / 4), 66px);
@@ -1072,7 +1078,14 @@
 
 /* ── Mobile responsive ── */
 
-@media (hover: none) {
+/* 只按宽度判断手机形态：部分安卓 WebView（华为自带浏览器、夸克、APK 内
+   WebView）会把 hover/pointer 上报成 hover:hover、pointer:fine，导致原来的
+   `and (hover: none) and (pointer: coarse)` 不匹配，整段窄屏全屏布局
+   （尺寸跟随视口、禁止页面滚动、去掉外壳边框、键盘避让、状态栏上移）全部
+   失效，表现为：整块画面比屏幕大、可上下左右拖动、四周白边、键盘跑到屏外。
+   实测相关设备视口宽度为 372/373，宽度条件成立，问题出在 hover/pointer。
+   桌面端视口宽度远超 500px，去掉这两项不改变桌面端行为。 */
+@media (max-width: 500px) {
 
   /* 用户在设置里显式开启「显示系统状态栏」且运行时不在全屏时，控制器才会挂
      data-pwa-display-mode 标记（见 pwa-manifest-injector）：此时所有 App 共用系统
@@ -1483,4 +1496,103 @@
     transform: scale(var(--compat-layout-scale, 1));
     transform-origin: top left;
   }
+}
+
+/* ══════════════════════════════════════════
+   窄屏全屏兜底：不依赖媒体查询
+   ══════════════════════════════════════════ */
+/* 上面的窄屏布局写在 @media (max-width: 500px) 里。部分安卓 WebView（华为自带
+   浏览器、夸克、APK 壳）实测布局视口 372~373，宽度条件本应成立，线上却仍然
+   「外壳还在、整页可上下左右拖动、四周白边」——而 html/body{overflow:hidden}
+   只存在于那个媒体查询块内部（styles/base.css 的 html/body 不含 overflow），
+   整页可拖动正好反证该块未生效。
+   所以这里按运行时实测宽度打上的 html[data-narrow-viewport="1"] 标记
+   （见 components/narrow-viewport-flag.tsx）把同一套声明再写一遍：属性选择器
+   特异性高于 base.css 的 html,body 与 .app-root，既覆盖「媒体查询没命中」，
+   也覆盖「被后续样式覆盖」。数值与上面的媒体查询块逐条一致，未新增任何尺寸。
+   桌面端不打标记，本段不生效，行为不变。平板/折叠屏分支（min-width:501px）
+   因标记只在宽度 <=500 时存在而互不影响。 */
+html[data-narrow-viewport="1"] {
+  --phone-screen-width: 100vw;
+  --phone-screen-height: 100dvh;
+}
+
+html[data-narrow-viewport="1"],
+html[data-narrow-viewport="1"] body {
+  overflow: hidden;
+  width: 100%;
+  height: 100dvh;
+  background: var(--c-page-body-bg);
+}
+
+html[data-narrow-viewport="1"] .app-root {
+  width: 100vw;
+  height: 100lvh;
+  padding: 0;
+  display: flex;
+  justify-content: flex-start;
+  align-items: flex-start;
+  overflow: hidden;
+  background: var(--c-page-body-bg);
+}
+
+html[data-narrow-viewport="1"] .phone-shell-wrap {
+  --phone-case-padding: 0px;
+  --phone-case-border-size: 0px;
+  --phone-frame-size: 0px;
+  --phone-screen-radius: 0px;
+  --phone-frame-radius: 0px;
+  --phone-case-radius: 0px;
+  width: var(--phone-screen-width);
+  margin-inline: 0;
+  gap: 0;
+  transform-origin: top left;
+  margin-top: calc(-1 * var(--status-bar-drop, 0px));
+  transform: translate3d(0, calc(-1 * var(--mobile-keyboard-lift, 0px)), 0) scale(var(--compat-layout-scale, 1));
+  will-change: transform;
+}
+
+html[data-narrow-viewport="1"] .phone-shell-wrap .phone-case {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+html[data-narrow-viewport="1"] .phone-shell-wrap .phone-case::before,
+html[data-narrow-viewport="1"] .phone-shell-wrap .phone-case::after {
+  display: none;
+}
+
+html[data-narrow-viewport="1"] .phone-shell-wrap .phone-frame {
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+html[data-narrow-viewport="1"] .phone-shell-wrap .phone-frame::before,
+html[data-narrow-viewport="1"] .phone-shell-wrap .phone-frame::after {
+  display: none;
+}
+
+html[data-narrow-viewport="1"] .app-root.splash-root {
+  width: 100vw;
+  height: 100lvh;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  overflow: hidden;
+  background: var(--c-page-body-bg);
+}
+
+html[data-narrow-viewport="1"] .splash-shell-wrap {
+  width: var(--phone-screen-width);
+  transform-origin: top left;
+}
+
+html[data-narrow-viewport="1"] .splash-shell-wrap .phone-case,
+html[data-narrow-viewport="1"] .splash-shell-wrap .phone-frame {
+  width: var(--phone-screen-width);
 }

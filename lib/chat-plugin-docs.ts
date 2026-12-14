@@ -116,6 +116,10 @@ opts.timeoutMs 覆盖该 transform 的超时（默认 8000ms）。在 transform 
 - \`ctx.data.messages.list(sessionId)\` → 消息数组；\`.push({ sessionId, role, content, ... })\` 发一条消息（role: "user" | "assistant" | "system"）；\`.update(id, patch)\` 改消息
 - \`await ctx.data.messages.resolveMedia(msg)\` → 把消息的二进制媒体（图片/语音/视频/文件）解析成真实字节：返回 \`{ dataURL, blob, mimeType, category }\`（category: image/audio/video/file），无媒体或失败返回 null。聊天里的图片/语音等存的是 mediastore:// 引用不能直接用，要靠这个解析。dataURL 可直接塞进视觉 API 的 image_url。
 - \`ctx.data.sessions.list()\` / \`.get(id)\` → 会话（含 isGroup、contactId 等）
+- \`ctx.data.sessions.resolveCharacterId(sessionId)\` → **本聊天对应的规范 Character.id**（群聊或解析不出时返回 null）。
+  ⚠️ **要拿当前聊天的角色，必须用这个**：会话的 \`contactId\` 在历史数据里存的是联系人 ID（\`contact_...\`），
+  直接拿它去 \`ctx.data.characters.get()\` 会查不到，插件就会误报「找不到本聊天的人设」。
+  正确写法：\`const cid = ctx.data.sessions.resolveCharacterId(sessionId); const ch = cid ? ctx.data.characters.get(cid) : null;\`
 - \`ctx.data.contacts.list()\` → 聊天联系人
 - \`ctx.data.characters.list()\` / \`.get(id)\` → 角色卡
 - \`ctx.data.variables\` —— **跨插件共享**的变量池（好感度、心情这类世界状态）：

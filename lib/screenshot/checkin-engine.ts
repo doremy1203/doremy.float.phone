@@ -15,7 +15,7 @@
 //  - **失败如实说**：没能截图时写的是「截屏失败」而不是「对方没给看」，
 //    免得角色误以为用户拒绝、做出委屈的反应。
 
-import { pushChatMessage, loadChatSessions, getActiveChatSessionId } from "../chat-storage";
+import { pushChatMessage, loadChatSessions, getActiveChatSessionId, resolveSessionCharacterId } from "../chat-storage";
 import { loadCharacters } from "../character-storage";
 import { recordUserShot } from "./engine";
 import { requestBackgroundChatReply } from "../follow-up-service";
@@ -99,10 +99,16 @@ export function checkInReadiness(): {
   };
 }
 
-/** 找一个角色的最新私聊会话（查岗只发生在私聊里）。 */
+/**
+ * 找一个角色的最新私聊会话（查岗只发生在私聊里）。
+ *
+ * 必须走 resolveSessionCharacterId：历史会话的 session.contactId 里存的是
+ * ChatContact.id（contact_...），直接和 Character.id 比较永远对不上，
+ * 于是「还没有和这个角色的聊天」会把所有角色都判死——包括已经聊过的。
+ */
 export function findLatestPrivateSession(characterId: string): string | null {
   const sessions = loadChatSessions()
-    .filter(session => !session.isGroup && session.contactId === characterId)
+    .filter(session => !session.isGroup && resolveSessionCharacterId(session) === characterId)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return sessions[0]?.id ?? null;
 }
@@ -120,14 +126,16 @@ export async function runCheckIn(
   const cfg = config ?? loadCharacterCheckIn(characterId);
   if (!cfg.enabled) return { ok: false, reason: "这个角色没有开启查岗" };
 
-  const sessionId = findLatestPrivateSession(characterId);
-  if (!sessionId) return { ok: false, reason: "还没有和这个角色的聊天" };
-
+  // 先查环境、再查会话：环境问题（壳/系统/无障碍/浮窗）是「这台机器做不到」，
+  // 会话缺失只是「还没聊过」。顺序反了会让权限没开也报成「还没有和这个角色的聊天」。
   const readiness = checkInReadiness();
   if (!readiness.bridgeAvailable) return { ok: false, reason: "当前 App 版本不支持查岗" };
   if (!readiness.supported) return { ok: false, reason: "系统版本太低，查岗需要 Android 11 及以上" };
   if (!readiness.accessibilityOn) return { ok: false, reason: "无障碍服务没有开启" };
   if (!readiness.overlayReady) return { ok: false, reason: "浮窗权限没有授予，弹不出确认浮层" };
+
+  const sessionId = findLatestPrivateSession(characterId);
+  if (!sessionId) return { ok: false, reason: "还没有和这个角色的聊天" };
 
   const character = loadCharacters().find(c => c.id === characterId);
   const name = character?.name?.trim() || "TA";

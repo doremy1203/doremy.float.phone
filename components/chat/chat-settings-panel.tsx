@@ -15,6 +15,7 @@ import {
     getChatMessagePreview,
     pushChatMessage,
     removeChatContact,
+    resolveSessionCharacterId,
     normalizeVisionImagePromptLimit,
     MAX_VISION_IMAGE_PROMPT_LIMIT,
     loadChatAppSettings,
@@ -387,12 +388,17 @@ export function ChatSettingsPanel({
     const statusPresetSupported = useMemo(() => {
         if (session.isGroup) return false;
         try {
-            const slot = resolveBinding(loadBindingConfig(), session.contactId, "chat");
+            // 必须传规范角色 ID：resolveBinding 内部是 characterBindings.find(b => b.characterId === 传入值)
+            // 的精确匹配，没有兜底解析。老私聊的 session.contactId 是 contact_...，传进去必然查不到，
+            // 会静默回落到全局默认，于是「这个角色的状态栏预设」判定和实际生效的预设对不上。
+            const bindingCharacterId = resolveSessionCharacterId(session) ?? session.contactId;
+            const slot = resolveBinding(loadBindingConfig(), bindingCharacterId, "chat");
             const presets = loadPresets();
             const preset = (slot.presetId ? presets.find(item => item.id === slot.presetId) : null) ?? presets.find(item => item.builtIn) ?? null;
             return !!preset && presetSupportsStatusRegion(preset.prompts.map(item => item.content));
         } catch { return false; }
-    }, [session.isGroup, session.contactId]);
+        // characterId 也参与解析（解析优先级里它最靠前），漏掉它会让同一会话切换身份后不重算。
+    }, [session.isGroup, session.contactId, session.characterId]);
     const saveStatusRegion = (next: StatusRegionConfig) => {
         setStatusRegion(next);
         saveStatusRegionConfig(session.id, next);
@@ -1908,9 +1914,13 @@ export function ChatSettingsPanel({
                     confirmLabel="删除"
                     cancelLabel="取消"
                     onConfirm={() => {
-                        removeChatContact(session.contactId);
+                        // 必须用规范角色 ID：contactId 可能是联系人 id（contact_...），
+                        // 直接传进去匹配不到 contacts[].characterId，好友根本删不掉
+                        // （实报：删除好友后角色仍在联系人列表）。
+                        const targetCharacterId = resolveSessionCharacterId(session) || session.contactId;
+                        removeChatContact(targetCharacterId);
                         // Fire-and-forget: AI reacts to being deleted
-                        triggerDeleteFriendReaction(session.contactId).catch(() => {});
+                        triggerDeleteFriendReaction(targetCharacterId).catch(() => {});
                         setShowConfirmDelete(false);
                         onDeleteFriend?.();
                     }}

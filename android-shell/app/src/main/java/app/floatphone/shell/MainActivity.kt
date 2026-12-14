@@ -1468,7 +1468,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         // 首帧主动请求一次 insets，确保启动即拿到状态栏高度（部分机型不会自动派发首次回调）。
         ViewCompat.requestApplyInsets(rootContainer)
 
-        webView.settings.apply {
+                webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true

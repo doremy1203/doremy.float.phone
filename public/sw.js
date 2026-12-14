@@ -172,6 +172,28 @@ self.addEventListener("notificationclick", (event) => {
   );
 });
 
+// 部署换版后，旧页面引用的 /_next/static/chunks/*.js 已被新部署替换，
+// cache-first 会把缓存里的旧分片（或 404）原样吐回去，页面直接崩在
+// ChunkLoadError。这里对分片请求加一层校验：缓存命中但内容已失效、
+// 或网络返回 404/5xx 时，清掉该条缓存并让请求走真网络。
+async function isUsableChunk(response) {
+  if (!response) return false;
+  if (!response.ok) return false;
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("text/html")) return false; // 被重写成了错误页/首页
+  return true;
+}
+
+async function cacheFirstChunk(request) {
+  const cache = await caches.open(RUNTIME_CACHE);
+  const cached = await cache.match(request);
+  if (cached && (await isUsableChunk(cached))) return cached;
+  if (cached) await cache.delete(request);
+  const response = await fetch(request);
+  if (response.ok) cache.put(request, response.clone());
+  return response;
+}
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.mode === "navigate") {
@@ -179,6 +201,12 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (isCacheableRequest(request)) {
+    const url = new URL(request.url);
+    // 带内容 hash 的分片：命中即用，但失效必须能自愈，否则换版必崩
+    if (url.pathname.startsWith("/_next/static/")) {
+      event.respondWith(cacheFirstChunk(request));
+      return;
+    }
     event.respondWith(cacheFirst(request));
   }
 });
