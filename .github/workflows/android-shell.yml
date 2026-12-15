@@ -47,7 +47,28 @@ jobs:
       - name: Decode keystore (optional)
         if: ${{ env.SHELL_KEYSTORE_BASE64 != '' }}
         run: |
-          echo "$SHELL_KEYSTORE_BASE64" | base64 -d > /tmp/shell.keystore
+          set -euo pipefail
+          for key in SHELL_KEYSTORE_PASSWORD SHELL_KEY_ALIAS SHELL_KEY_PASSWORD; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::$key is required when SHELL_KEYSTORE_BASE64 is configured."
+              exit 1
+            fi
+          done
+          if ! echo "$SHELL_KEYSTORE_BASE64" | base64 --decode > /tmp/shell.keystore; then
+            echo "::error::SHELL_KEYSTORE_BASE64 is not valid Base64."
+            exit 1
+          fi
+          test -s /tmp/shell.keystore
+          if ! keytool -certreq \
+            -keystore /tmp/shell.keystore \
+            -storepass "$SHELL_KEYSTORE_PASSWORD" \
+            -alias "$SHELL_KEY_ALIAS" \
+            -keypass "$SHELL_KEY_PASSWORD" \
+            -file /tmp/shell-certreq.pem; then
+            echo "::error::Release keystore validation failed. Check SHELL_KEYSTORE_PASSWORD, SHELL_KEY_ALIAS, SHELL_KEY_PASSWORD, and ensure the Base64 secret contains the original keystore."
+            exit 1
+          fi
+          echo "Release keystore credentials validated."
           echo "SHELL_KEYSTORE_FILE=/tmp/shell.keystore" >> "$GITHUB_ENV"
 
       - name: Validate optional release signing secrets
