@@ -317,6 +317,12 @@
             android:enabled="true"
             android:exported="false" />
 
+        <!-- Daily auto-backup alarm: notifies the live WebView, then reschedules itself. -->
+        <receiver
+            android:name=".AutoBackupAlarmReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- 专注通行证查岗：精确闹钟到点直接拉起 CheckInService 浮层，不依赖网页进程。 -->
         <receiver
             android:name=".FocusPassCheckInAlarmReceiver"

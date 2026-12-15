@@ -896,9 +896,6 @@ async function generateImageFromConfiguredApiInternal(params: {
   const userAppearancePrompt = includeUserAppearance && userReference?.featurePrompt?.trim()
     ? `玩家本人稳定外观（只用于识别本人；服装、姿势、表情和场景以本次提示词为准）：${userReference.featurePrompt.trim()}`
     : "";
-  const identityPolicy = (involvedCharacterIds.length || includeUserAppearance)
-    ? "身份与画风参考规则：每个人物的脸型、五官、发色发型、体型、年龄感和服饰风格，以及整体画风，都必须与各自的参考图保持一致。参考图是二次元/动漫/插画就保持二次元/动漫/插画，参考图是照片就保持照片质感；严禁把二次元角色改成三次元真人写实，也严禁擅自转换画风。只有姿势、表情、场景和构图可以按本次描述变化。"
-    : "";
   const participantNames = resolvedParticipantIds.map(id =>
     id === "__user__" ? "用户本人" : (characterById.get(id)?.name || id),
   );
@@ -907,7 +904,7 @@ async function generateImageFromConfiguredApiInternal(params: {
   const participantNamingLine = resolvedParticipantIds.length > 1
     ? `【出镜人物】${participantNames.join("、")}。画面里提到每个人时必须使用以上准确名字；不要用“女人/男人/男孩/女孩/孩子/对方/她/他”等泛称代替人物身份。`
     : "";
-  const identityPrompt = [participantNamingLine, identityPolicy, ...characterIdentityPrompt, userAppearancePrompt].filter(Boolean).join("\n");
+  const identityPrompt = [participantNamingLine, ...characterIdentityPrompt, userAppearancePrompt].filter(Boolean).join("\n");
 
   // NovelAI 当前生成接口不接收多张身份参考图。仍传入每位出镜角色的文字身份锚点，
   // 不把多张脸图混成一张参考图，避免模型将多位角色的身份融合。

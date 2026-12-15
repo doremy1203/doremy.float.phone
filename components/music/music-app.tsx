@@ -3,7 +3,7 @@
 
 import { useState, useEffect, useRef, useCallback, type ReactNode } from "react";
 import {
-    loadAllTracks, saveTrack, deleteTrack,
+    loadAllTracks, saveTrack, deleteTrack, updateTrackMeta,
     generateTrackId, parseFilename, getAudioDuration,
     type MusicTrack,
 } from "@/lib/music-storage";
@@ -24,6 +24,11 @@ import {
     type NeteasePlaylistDetail, type NeteaseUserDetail, type NeteasePlayRecord,
     type NeteaseDjRadio, type NeteaseDjProgram, type NeteaseAlbumSub, type NeteaseUserEvent,
 } from "@/lib/music-service";
+import { listStudioWorks, loadStudioWorkAudio, loadStudioWorkCover, removeStudioWork, type StudioWork } from "@/lib/music-studio-library";
+import { syncHaimianWorksToStudio } from "@/lib/music-studio-haimian-sync";
+import { applyLibraryCoverToStudioWork } from "@/lib/music-studio-cover-sync";
+import { downloadMusicTrack, downloadWorkAudio } from "@/lib/music-download";
+import { getTrackPlayCount } from "@/lib/music-stats";
 import { clearMusicCloudSyncData } from "@/lib/chat-engine";
 import MusicCommentsPage from "./music-comments";
 import MusicStudio from "./music-studio";
@@ -33,12 +38,14 @@ import {
 } from "@/lib/music-bg";
 
 type Props = { onClose: () => void };
-type TabId = "overview" | "recommend" | "mine" | "search" | "local" | "studio";
+type TabId = "overview" | "recommend" | "mine" | "works" | "local" | "studio";
 
 export default function MusicApp({ onClose }: Props) {
     const [tracks, setTracks] = useState<MusicTrack[]>([]);
     const [loading, setLoading] = useState(true);
     const [tab, setTab] = useState<TabId>("overview");
+    const [onlineSearchOpen, setOnlineSearchOpen] = useState(false);
+    const [onlineSearchQuery, setOnlineSearchQuery] = useState("");
     const [hasNetease, setHasNetease] = useState(false);
     const [showSettings, setShowSettings] = useState(false);
     const [showCssEditor, setShowCssEditor] = useState(false);
@@ -50,6 +57,8 @@ export default function MusicApp({ onClose }: Props) {
     const [musicToast, setMusicToast] = useState<string | null>(null);
     const [pendingPlayTrackId, setPendingPlayTrackId] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const coverInputRef = useRef<HTMLInputElement>(null);
+    const [coverTargetId, setCoverTargetId] = useState<string | null>(null);
     const musicToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const musicLoadingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [bgCfg, setBgCfg] = useState<MusicBgConfig>(() => loadMusicBg());
@@ -180,7 +189,46 @@ export default function MusicApp({ onClose }: Props) {
         e.stopPropagation();
         await deleteTrack(trackId);
         setTracks(prev => prev.filter(t => t.id !== trackId));
+        player.removeFromQueue(trackId);
         if (player.currentTrack?.id === trackId) player.stop();
+    };
+
+    const handleDownloadLocal = async (track: MusicTrack, e: React.MouseEvent) => {
+        e.stopPropagation();
+        const result = await downloadMusicTrack(track);
+        showMusicToast(result.message, 2400);
+    };
+
+    const handlePickLocalCover = (track: MusicTrack, e: React.MouseEvent) => {
+        e.stopPropagation();
+        setCoverTargetId(track.id);
+        coverInputRef.current?.click();
+    };
+
+    const handleLocalCoverFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        const targetId = coverTargetId;
+        event.target.value = "";
+        setCoverTargetId(null);
+        if (!file || !targetId) return;
+        if (!file.type.startsWith("image/")) {
+            showMusicToast("请选择图片文件", 2200);
+            return;
+        }
+        try {
+            const coverUrl = await squareCoverDataUrl(file);
+            await updateTrackMeta(targetId, { coverUrl, coverManual: true });
+            setTracks((previous) => previous.map((item) => item.id === targetId ? { ...item, coverUrl, coverManual: true } : item));
+            try {
+                await applyLibraryCoverToStudioWork(targetId, coverUrl);
+            } catch {
+                showMusicToast("曲库封面已更新，但作品页封面同步失败，请重试", 2600);
+                return;
+            }
+            showMusicToast("专辑封面已更新", 2200);
+        } catch (error) {
+            showMusicToast(error instanceof Error ? error.message : "封面更新失败", 2400);
+        }
     };
 
     /** Convert NeteaseSearchResult → MusicTrack */
@@ -298,6 +346,8 @@ export default function MusicApp({ onClose }: Props) {
             <div className="music-header">
                 <div className="music-header-left">
                     <button className="music-header-action" onClick={() => {
+                        if (tab === "recommend" && onlineSearchOpen) { setOnlineSearchOpen(false); setOnlineSearchQuery(""); return; }
+                        if (tab === "works") { setTab("overview"); return; }
                         if (dailyView) { setDailyView(null); }
                         else if (activePlaylist) { setActivePlaylist(null); }
                         else { onClose(); }
@@ -308,7 +358,7 @@ export default function MusicApp({ onClose }: Props) {
                     </button>
                 </div>
                 <div className="music-header-title">
-                    {dailyView ? "每日推荐" : activePlaylist && tab === "recommend" ? "歌单详情" : tab === "overview" ? "音乐" : tab === "recommend" ? "发现" : tab === "search" ? "搜索" : tab === "mine" ? "我的" : tab === "studio" ? "音乐工作室" : "本地音乐"}
+                    {tab === "recommend" && onlineSearchOpen ? "搜索" : dailyView ? "每日推荐" : activePlaylist && tab === "recommend" ? "歌单详情" : tab === "overview" ? "音乐" : tab === "recommend" ? "发现" : tab === "works" ? "作品" : tab === "mine" ? "我的" : tab === "studio" ? "音乐工作室" : "本地音乐"}
                 </div>
                 <div className="music-header-right">
                     <button className="music-header-action" onClick={() => setShowSettings(true)} title="设置">
@@ -365,7 +415,7 @@ export default function MusicApp({ onClose }: Props) {
                         <div className="mo-section-head"><strong>音乐空间</strong><span>EXPLORE</span></div>
                         <div className="mo-grid">
                             {hasNetease && <button className="mo-card" onClick={() => { setTab("recommend"); setActivePlaylist(null); setDailyView(null); }}><span className="mo-icon">✦</span><b>为你推荐</b><small>每日推荐、精选歌单与排行榜</small></button>}
-                            <button className="mo-card" onClick={() => hasNetease ? setTab("search") : setShowSettings(true)}><span className="mo-icon">⌕</span><b>搜索音乐</b><small>{hasNetease ? "查找歌曲、歌手与专辑" : "配置在线服务后即可搜索"}</small></button>
+                            <button className="mo-card" onClick={() => setTab("works")}><span className="mo-icon">♫</span><b>TA 的作品</b><small>搜索、管理和下载角色创作和演唱的作品</small></button>
                             <button className="mo-card" onClick={() => setTab("local")}><span className="mo-icon">▤</span><b>本地曲库</b><small>导入音频、播放和管理自己的音乐</small></button>
                             <button className="mo-card" onClick={() => hasNetease ? setTab("mine") : setShowSettings(true)}><span className="mo-icon">♡</span><b>我的收藏</b><small>歌单、收藏与个人音乐记录</small></button>
                             <button className="mo-card" onClick={() => setTab("studio")}><span className="mo-icon">♫</span><b>创作工作室</b><small>五种乐器、多轨录制与歌曲创作</small></button>
@@ -377,7 +427,14 @@ export default function MusicApp({ onClose }: Props) {
             )}
 
             {/* Tab content */}
-            {tab === "recommend" && hasNetease && (dailyView ? (
+            {tab === "recommend" && hasNetease && (onlineSearchOpen ? (
+                <OnlineSearchTab
+                    key={onlineSearchQuery || "empty"}
+                    initialQuery={onlineSearchQuery}
+                    formatTime={formatTime}
+                    onPlayNetease={handlePlayNetease}
+                />
+            ) : dailyView ? (
                 <DailySongsPage
                     songs={dailyView}
                     player={player}
@@ -399,10 +456,8 @@ export default function MusicApp({ onClose }: Props) {
                 />
             ) : (
                 <RecommendTab
-                    formatTime={formatTime}
-                    onPlayNetease={handlePlayNetease}
                     onPlayAll={handlePlayAllNetease}
-                    onGoSearch={() => setTab("search")}
+                    onOpenSearch={(query) => { setOnlineSearchQuery(query || ""); setOnlineSearchOpen(true); }}
                     onOpenDaily={setDailyView}
                     onOpenPlaylist={setActivePlaylist}
                 />
@@ -424,12 +479,13 @@ export default function MusicApp({ onClose }: Props) {
                 />
             )}
 
-            {tab === "studio" && <MusicStudio />}
+            <div style={{ display: tab === "studio" ? "flex" : "none", flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column" }}><MusicStudio /></div>
 
             {tab === "local" && (
                 <>
                     {/* Header Action: Upload Area inside the tab - Removed inline version */}
                     <input ref={fileInputRef} type="file" accept="audio/*,.mp3,.m4a,.aac,.ogg,.wav,.flac" multiple hidden onChange={(e) => handleUpload(e.target.files)} />
+                    <input ref={coverInputRef} type="file" accept="image/*" hidden onChange={(event) => void handleLocalCoverFile(event)} />
 
                     {/* Song list */}
                     {loading ? (
@@ -437,14 +493,12 @@ export default function MusicApp({ onClose }: Props) {
                     ) : tracks.length === 0 ? (
                         <div className="music-empty"><div className="music-empty-icon">♪</div><div className="music-empty-text">还没有音乐</div></div>
                     ) : (
-                        <SongList tracks={tracks} player={player} formatTime={formatTime} onDelete={handleDelete} onPlay={handlePlay} />
+                        <SongList tracks={tracks} player={player} formatTime={formatTime} onDelete={handleDelete} onPlay={handlePlay} onDownload={handleDownloadLocal} onChangeCover={handlePickLocalCover} />
                     )}
                 </>
             )}
 
-            {tab === "search" && hasNetease && (
-                <OnlineSearchTab player={player} formatTime={formatTime} onPlayNetease={handlePlayNetease} />
-            )}
+            {tab === "works" && <StudioWorksTab player={player} onToast={showMusicToast} />}
 
             {/* Floating buttons */}
             {tab === "local" && (
@@ -522,13 +576,13 @@ export default function MusicApp({ onClose }: Props) {
                 <button className="music-tabbar-item" {...(tab === "overview" ? { "data-active": "" } : {})} onClick={() => { setTab("overview"); setActivePlaylist(null); setDailyView(null); }}>
                     <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"><path d="M3 10.5 12 3l9 7.5V21h-6v-6h-6v6H3z" /></svg><span>首页</span>
                 </button>
-                {hasNetease && <button className="music-tabbar-item" {...(tab === "recommend" ? { "data-active": "" } : {})} onClick={() => { setTab("recommend"); setActivePlaylist(null); setDailyView(null); }}>
+                {hasNetease && <button className="music-tabbar-item" {...(tab === "recommend" ? { "data-active": "" } : {})} onClick={() => { setTab("recommend"); setActivePlaylist(null); setDailyView(null); setOnlineSearchOpen(false); setOnlineSearchQuery(""); }}>
                     <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="m12 2 2.7 6.1L21 11l-6.3 2.9L12 20l-2.7-6.1L3 11l6.3-2.9z" /></svg><span>发现</span>
                 </button>}
-                {hasNetease && <button className="music-tabbar-item" {...(tab === "search" ? { "data-active": "" } : {})} onClick={() => setTab("search")}>
-                    <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg><span>搜索</span>
-                </button>}
-                <button className="music-tabbar-item" {...(tab === "studio" ? { "data-active": "" } : {})} onClick={() => { setTab("studio"); setActivePlaylist(null); setDailyView(null); }}>
+                <button className="music-tabbar-item" {...(tab === "works" ? { "data-active": "" } : {})} onClick={() => { setTab("works"); setActivePlaylist(null); setDailyView(null); setOnlineSearchOpen(false); }}>
+                    <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="2.4" /></svg><span>作品</span>
+                </button>
+                <button className="music-tabbar-item" {...(tab === "studio" ? { "data-active": "" } : {})} onClick={() => { setTab("studio"); setActivePlaylist(null); setDailyView(null); setOnlineSearchOpen(false); }}>
                     <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M4 18V6l12-2v12" /><circle cx="7" cy="18" r="3" /><circle cx="19" cy="16" r="3" /><path d="M4 10l12-2" /></svg><span>创作</span>
                 </button>
                 <button className="music-tabbar-item" {...(tab === "local" ? { "data-active": "" } : {})} onClick={() => { setTab("local"); setActivePlaylist(null); }}>
@@ -570,11 +624,9 @@ function greetingByHour(): { hello: string; sub: string } {
     return { hello: "夜深了", sub: "适合戴上耳机的时刻" };
 }
 
-function RecommendTab({ formatTime, onPlayNetease, onPlayAll, onGoSearch, onOpenDaily, onOpenPlaylist }: {
-    formatTime: (s: number) => string;
-    onPlayNetease: (r: NeteaseSearchResult) => void;
+function RecommendTab({ onPlayAll, onOpenSearch, onOpenDaily, onOpenPlaylist }: {
     onPlayAll: (results: NeteaseSearchResult[]) => void;
-    onGoSearch: () => void;
+    onOpenSearch: (query?: string) => void;
     onOpenDaily: (songs: NeteaseSearchResult[]) => void;
     onOpenPlaylist: (playlist: NeteasePlaylist) => void;
 }) {
@@ -619,7 +671,7 @@ function RecommendTab({ formatTime, onPlayNetease, onPlayAll, onGoSearch, onOpen
             <div className="music-greet">
                 <div className="music-greet-hello">{greeting.hello}</div>
                 <div className="music-greet-sub">{dailySongs.length > 0 ? `根据你的口味，今天更新了 ${dailySongs.length} 首推荐` : greeting.sub}</div>
-                <button className="music-search-pill" onClick={onGoSearch}>
+                <button className="music-search-pill" onClick={() => onOpenSearch()}>
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
                     <span>{hotSearches[0]?.keyword || "搜索歌曲、歌手、歌单"}</span>
                 </button>
@@ -697,7 +749,7 @@ function RecommendTab({ formatTime, onPlayNetease, onPlayAll, onGoSearch, onOpen
                         <MusicSection title="热搜" action="实时">
                             <div className="music-hot-list">
                                 {hotSearches.slice(0, 8).map((item, idx) => (
-                                    <button key={`${item.keyword}-${idx}`} className="music-hot-item" onClick={() => searchNetease(item.keyword, 1).then(result => result[0] && onPlayNetease(result[0]))}>
+                                    <button key={`${item.keyword}-${idx}`} className="music-hot-item" onClick={() => onOpenSearch(item.keyword)}>
                                         <span className="music-hot-rank" {...(idx < 3 ? { "data-top": "" } : {})}>{idx + 1}</span>
                                         <span className="music-hot-word">{item.keyword}</span>
                                         {item.content && <span className="music-hot-desc">{item.content}</span>}
@@ -756,7 +808,7 @@ function DailySongsPage({ songs, player, formatTime, onPlayNetease, onPlayAll }:
                             )}
                             <div className="music-song-info">
                                 <div className="music-song-title">{r.name}</div>
-                                <div className="music-song-artist">{r.artists}{r.album ? ` · ${r.album}` : ""}</div>
+                                <div className="music-song-artist">{r.artists}{r.album ? ` · ${r.album}` : ""}{getTrackPlayCount(`netease_${r.id}`) > 0 ? ` · 播放 ${getTrackPlayCount(`netease_${r.id}`)} 次` : ""}</div>
                             </div>
                             <div className="music-song-duration">{formatTime(r.duration / 1000)}</div>
                         </div>
@@ -1178,6 +1230,7 @@ function NeteaseSongRow({ song, index, formatTime, onPlay }: {
     formatTime: (s: number) => string;
     onPlay: (song: NeteaseSearchResult) => void;
 }) {
+    const playCount = getTrackPlayCount(`netease_${song.id}`);
     return (
         <div className="music-song" style={{ animationDelay: `${Math.min(index * 0.04, 0.5)}s` }} onClick={() => onPlay(song)}>
             <div className="music-song-cover">
@@ -1189,7 +1242,7 @@ function NeteaseSongRow({ song, index, formatTime, onPlay }: {
             </div>
             <div className="music-song-info">
                 <div className="music-song-title">{song.name}</div>
-                <div className="music-song-artist">{song.artists}{song.album ? ` · ${song.album}` : ""}</div>
+                <div className="music-song-artist">{song.artists}{song.album ? ` · ${song.album}` : ""}{playCount > 0 ? ` · 播放 ${playCount} 次` : ""}</div>
             </div>
             <div className="music-song-duration">{formatTime(song.duration / 1000)}</div>
         </div>
@@ -1197,12 +1250,39 @@ function NeteaseSongRow({ song, index, formatTime, onPlay }: {
 }
 
 // ── Song List (local) ──
-function SongList({ tracks, player, formatTime, onDelete, onPlay }: {
+async function squareCoverDataUrl(file: File): Promise<string> {
+    const url = URL.createObjectURL(file);
+    try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const image = new Image();
+            image.onload = () => resolve(image);
+            image.onerror = () => reject(new Error("图片读取失败"));
+            image.src = url;
+        });
+        const side = Math.min(img.width, img.height);
+        const sx = Math.max(0, Math.round((img.width - side) / 2));
+        const sy = Math.max(0, Math.round((img.height - side) / 2));
+        const outSize = 512;
+        const canvas = document.createElement("canvas");
+        canvas.width = outSize;
+        canvas.height = outSize;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("图片处理失败");
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, outSize, outSize);
+        return canvas.toDataURL("image/jpeg", 0.84);
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+function SongList({ tracks, player, formatTime, onDelete, onPlay, onDownload, onChangeCover }: {
     tracks: MusicTrack[];
     player: MusicControlsValue;
     formatTime: (s: number) => string;
     onDelete: (id: string, e: React.MouseEvent) => void;
     onPlay: (t: MusicTrack) => void;
+    onDownload: (t: MusicTrack, e: React.MouseEvent) => void;
+    onChangeCover: (t: MusicTrack, e: React.MouseEvent) => void;
 }) {
     const [deleteTarget, setDeleteTarget] = useState<MusicTrack | null>(null);
 
@@ -1226,11 +1306,21 @@ function SongList({ tracks, player, formatTime, onDelete, onPlay }: {
                         </div>
                         <div className="music-song-info">
                             <div className="music-song-title">{track.title}</div>
-                            <div className="music-song-artist">{track.artist}</div>
+                            <div className="music-song-artist">{track.artist}{` · 播放 ${Math.max(0, Number(track.playCount) || 0)} 次`}</div>
                         </div>
                         <div className="music-song-duration">{formatTime(track.duration)}</div>
                         <div className="music-song-actions">
-                            <button className="music-song-action-btn" data-danger="" onClick={(e) => { e.stopPropagation(); setDeleteTarget(track); }}>
+                            <button className="music-song-action-btn" onClick={(e) => onChangeCover(track, e)} title="更换专辑封面" aria-label={`更换 ${track.title} 的专辑封面`}>
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                                    <rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" />
+                                </svg>
+                            </button>
+                            <button className="music-song-action-btn" onClick={(e) => onDownload(track, e)} title="下载音频" aria-label={`下载 ${track.title}`}>
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 21h14" />
+                                </svg>
+                            </button>
+                            <button className="music-song-action-btn" data-danger="" onClick={(e) => { e.stopPropagation(); setDeleteTarget(track); }} title="从曲库删除" aria-label={`删除 ${track.title}`}>
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                                     <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                                 </svg>
@@ -1260,25 +1350,284 @@ function SongList({ tracks, player, formatTime, onDelete, onPlay }: {
     );
 }
 
-// ── Online Search Tab ──
-function OnlineSearchTab({ player, formatTime, onPlayNetease }: {
+// ── Role Works Tab: the same StudioWork archive used by singing page ──
+function StudioWorksTab({ player, onToast }: {
     player: MusicControlsValue;
+    onToast: (text: string, duration?: number) => void;
+}) {
+    const [works, setWorks] = useState<StudioWork[]>(() => listStudioWorks());
+    const [query, setQuery] = useState("");
+    const [loadingId, setLoadingId] = useState("");
+    const [busyId, setBusyId] = useState("");
+    const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
+    const [syncing, setSyncing] = useState(false);
+    const [syncStatus, setSyncStatus] = useState("");
+
+    useEffect(() => {
+        const refresh = () => setWorks(listStudioWorks());
+        window.addEventListener("music-studio-works-updated", refresh);
+        refresh();
+        return () => window.removeEventListener("music-studio-works-updated", refresh);
+    }, []);
+
+    useEffect(() => {
+        let disposed = false;
+        const created: string[] = [];
+        void Promise.all(works.map(async (work) => {
+            if (!work.coverRef) return [work.id, ""] as const;
+            const blob = await loadStudioWorkCover(work);
+            if (!blob) return [work.id, ""] as const;
+            const url = URL.createObjectURL(blob);
+            created.push(url);
+            return [work.id, url] as const;
+        })).then((entries) => {
+            if (disposed) {
+                created.forEach((url) => URL.revokeObjectURL(url));
+                return;
+            }
+            setCoverUrls(Object.fromEntries(entries));
+        });
+        return () => {
+            disposed = true;
+            created.forEach((url) => URL.revokeObjectURL(url));
+        };
+    }, [works]);
+
+    const filtered = works.filter((work) =>
+        [work.title, work.characterName, work.note, work.kind === "cover" ? "翻唱" : "原创"]
+            .some((value) => value.toLowerCase().includes(query.trim().toLowerCase())),
+    );
+
+    const coverDataUrlFor = async (work: StudioWork): Promise<string> => {
+        const blob = await loadStudioWorkCover(work);
+        if (!blob) return "";
+        return new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => resolve("");
+            reader.readAsDataURL(blob);
+        });
+    };
+
+    const trackForWork = async (work: StudioWork, blob: Blob): Promise<MusicTrack> => {
+        const id = `studio-${work.id}`;
+        const existing = (await loadAllTracks()).find((track) => track.id === id);
+        const workCoverUrl = await coverDataUrlFor(work);
+        // 用户在曲库手动换过的封面优先保留，避免点作品页播放时又被旧封面盖回去。
+        const coverUrl = existing?.coverManual && existing.coverUrl
+            ? existing.coverUrl
+            : (workCoverUrl || existing?.coverUrl);
+        if (existing) {
+            return {
+                ...existing,
+                title: work.title,
+                artist: work.characterName || "TA",
+                album: "角色音乐工作室",
+                coverUrl: coverUrl || undefined,
+                lyrics: work.lyrics || existing.lyrics,
+            };
+        }
+        return {
+            id,
+            title: work.title,
+            artist: work.characterName || "TA",
+            album: "角色音乐工作室",
+            duration: await getAudioDuration(blob),
+            coverUrl: coverUrl || undefined,
+            lyrics: work.lyrics,
+            liked: false,
+            addedAt: new Date(work.createdAt).toISOString(),
+        };
+    };
+
+    const playWork = async (work: StudioWork) => {
+        if (loadingId) return;
+        setLoadingId(work.id);
+        try {
+            const blob = await loadStudioWorkAudio(work);
+            if (!blob) throw new Error("作品音频在本机媒体库中找不到。");
+            const track = await trackForWork(work, blob);
+            await saveTrack(track, blob);
+            player.setQueue([track, ...player.queue.filter((item) => item.id !== track.id)]);
+            player.playTrack(track);
+            onToast(`正在播放《${work.title}》`);
+        } catch (error) {
+            onToast(error instanceof Error ? error.message : "作品播放失败");
+        } finally {
+            setLoadingId("");
+        }
+    };
+
+    const addWorkToLibrary = async (work: StudioWork) => {
+        if (busyId) return;
+        setBusyId(work.id);
+        try {
+            const blob = await loadStudioWorkAudio(work);
+            if (!blob) throw new Error("作品音频在本机媒体库中找不到。");
+            const track = await trackForWork(work, blob);
+            await saveTrack(track, blob);
+            onToast(`《${work.title}》已加入曲库`);
+        } catch (error) {
+            onToast(error instanceof Error ? error.message : "加入曲库失败");
+        } finally {
+            setBusyId("");
+        }
+    };
+
+    const downloadWork = async (work: StudioWork) => {
+        if (busyId) return;
+        setBusyId(work.id);
+        try {
+            const blob = await loadStudioWorkAudio(work);
+            if (!blob) throw new Error("作品音频在本机媒体库中找不到。");
+            await downloadWorkAudio(work, blob);
+            onToast(`已开始下载《${work.title}》`);
+        } catch (error) {
+            onToast(error instanceof Error ? error.message : "下载失败");
+        } finally {
+            setBusyId("");
+        }
+    };
+
+    const syncHaimianWorks = async () => {
+        if (syncing) return;
+        let cookie = "";
+        try {
+            const raw = kvGet("music-studio-haimian-config-v1");
+            const saved = raw ? JSON.parse(raw) as { cookie?: string } : {};
+            cookie = typeof saved.cookie === "string" ? saved.cookie : "";
+        } catch {
+            cookie = "";
+        }
+        if (!cookie.trim()) {
+            const message = "请先在 音乐 → 创作 → 演唱 → 设置 里填写海绵音乐 Cookie";
+            setSyncStatus(message);
+            onToast(message, 3000);
+            return;
+        }
+        setSyncing(true);
+        setSyncStatus("正在连接海绵音乐…");
+        try {
+            const result = await syncHaimianWorksToStudio(cookie, {
+                onProgress: (message) => setSyncStatus(message),
+            });
+            setWorks(listStudioWorks());
+            const parts = [`新增 ${result.added} 首`, `更新/已存在 ${result.updated} 首`];
+            if (result.failed) parts.push(`失败 ${result.failed} 首`);
+            if (result.skipped) parts.push(`跳过 ${result.skipped} 个`);
+            if (result.coverFailed) parts.push(`封面缺 ${result.coverFailed} 张`);
+            const summary = `海绵同步完成：${parts.join("，")}`;
+            const detail = result.errors.length ? `（${result.errors[0]}）` : "";
+            setSyncStatus(summary + detail);
+            onToast(summary, 3200);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : "同步失败";
+            setSyncStatus(`同步失败：${message}`);
+            onToast(`同步失败：${message}`, 3200);
+        } finally {
+            setSyncing(false);
+        }
+    };
+
+    const deleteWork = async (work: StudioWork) => {
+        if (busyId) return;
+        if (!window.confirm(`删除作品《${work.title}》？音频和封面会一起删除。`)) return;
+        setBusyId(work.id);
+        try {
+            const trackId = `studio-${work.id}`;
+            player.removeFromQueue(trackId);
+            if (player.currentTrack?.id === trackId) player.stop();
+            await deleteTrack(trackId);
+            await removeStudioWork(work.id);
+            setWorks(listStudioWorks());
+            onToast(`已删除《${work.title}》`);
+        } catch (error) {
+            onToast(error instanceof Error ? error.message : "删除失败");
+        } finally {
+            setBusyId("");
+        }
+    };
+
+    return (
+        <div className="music-search-tab">
+            <div className="music-search-bar">
+                <input className="music-search-input" placeholder="搜索作品名、角色名或歌曲信息…" value={query}
+                    onChange={(event) => setQuery(event.target.value)} />
+                <span style={{ padding: "0 4px", color: "var(--c-music-muted, #998da0)", fontSize: 11, whiteSpace: "nowrap" }}>{filtered.length} 首</span>
+                <button type="button" className="music-work-btn music-work-sync" disabled={syncing} onClick={() => void syncHaimianWorks()}>
+                    {syncing ? "同步中…" : "同步海绵"}
+                </button>
+            </div>
+            {syncStatus && <div className="music-work-sync-status">{syncStatus}</div>}
+            {filtered.length ? (
+                <div className="music-list">
+                    {filtered.map((work, index) => {
+                        const playCount = getTrackPlayCount(`studio-${work.id}`);
+                        const busy = busyId === work.id || loadingId === work.id;
+                        return (
+                            <div key={work.id} className="music-work-item" style={{ animationDelay: `${Math.min(index * 0.04, 0.5)}s` }}>
+                                <div className="music-song" onClick={() => void playWork(work)}>
+                                    <div className="music-song-cover">
+                                        {coverUrls[work.id] ? <img src={coverUrls[work.id]} alt="" /> : <div className="music-song-cover-placeholder"><span style={{ fontSize: 20 }}>♫</span></div>}
+                                    </div>
+                                    <div className="music-song-info">
+                                        <div className="music-song-title">{work.title}</div>
+                                        <div className="music-song-artist">
+                                            {work.characterName || "TA"} · {work.kind === "cover" ? "翻唱" : "原创"}
+                                            {playCount > 0 ? ` · 播放 ${playCount} 次` : ""}
+                                        </div>
+                                    </div>
+                                    <div className="music-song-duration">{loadingId === work.id ? "加载中…" : new Date(work.createdAt).toLocaleDateString("zh-CN")}</div>
+                                </div>
+                                <div className="music-work-actions">
+                                    <button type="button" className="music-work-btn" disabled={busy} onClick={() => { setBusyId(work.id); void addWorkToLibrary(work).finally(() => setBusyId("")); }}>加入曲库</button>
+                                    <button type="button" className="music-work-btn" disabled={busy} onClick={() => { setBusyId(work.id); void downloadWork(work).finally(() => setBusyId("")); }}>下载</button>
+                                    <button type="button" className="music-work-btn danger" disabled={busy} onClick={() => { setBusyId(work.id); void deleteWork(work).finally(() => setBusyId("")); }}>删除</button>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            ) : (
+                <div className="music-empty">
+                    <div className="music-empty-icon">♫</div>
+                    <div className="music-empty-text">{query.trim() ? "没有找到匹配的作品" : "角色唱过的歌会显示在这里"}</div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+// ── Online Search (secondary page under 发现) ──
+function OnlineSearchTab({ formatTime, onPlayNetease, initialQuery }: {
     formatTime: (s: number) => string;
     onPlayNetease: (r: NeteaseSearchResult) => void;
+    initialQuery?: string;
 }) {
-    const [query, setQuery] = useState("");
+    const [query, setQuery] = useState(initialQuery || "");
     const [results, setResults] = useState<NeteaseSearchResult[]>([]);
     const [searching, setSearching] = useState(false);
+    const [searched, setSearched] = useState(false);
 
-    const doSearch = async () => {
-        if (!query.trim()) return;
+    const doSearch = useCallback(async (keyword?: string) => {
+        const text = (keyword ?? query).trim();
+        if (!text) return;
         setSearching(true);
+        setSearched(true);
         try {
-            const r = await searchNetease(query.trim());
+            const r = await searchNetease(text);
             setResults(r);
-        } catch { /* ignore */ }
-        setSearching(false);
-    };
+        } catch {
+            setResults([]);
+        } finally {
+            setSearching(false);
+        }
+    }, [query]);
+
+    useEffect(() => {
+        if (initialQuery?.trim()) void doSearch(initialQuery);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     return (
         <div className="music-search-tab">
@@ -1287,13 +1636,14 @@ function OnlineSearchTab({ player, formatTime, onPlayNetease }: {
                     className="music-search-input"
                     placeholder="搜索歌曲、歌手..."
                     value={query}
+                    autoFocus={!initialQuery}
                     onChange={(e) => setQuery(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && doSearch()}
+                    onKeyDown={(e) => e.key === "Enter" && void doSearch()}
                 />
-                <button className="music-search-btn" onClick={doSearch} disabled={searching} title="搜索">
+                <button className="music-search-btn" onClick={() => void doSearch()} disabled={searching || !query.trim()} title="搜索">
                     {searching ? (
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="music-spin">
-                            <line x1="12" y1="2" x2="12" y2="6"></line><line x1="12" y1="18" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"></line><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="6" y2="12"></line><line x1="18" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"></line><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"></line>
+                            <line x1="12" y1="2" x2="12" y2="6" /><line x1="12" y1="18" x2="12" y2="22" /><line x1="4.93" y1="4.93" x2="7.76" y2="7.76" /><line x1="16.24" y1="16.24" x2="19.07" y2="19.07" /><line x1="2" y1="12" x2="6" y2="12" /><line x1="18" y1="12" x2="22" y2="12" /><line x1="4.93" y1="19.07" x2="7.76" y2="16.24" /><line x1="16.24" y1="7.76" x2="19.07" y2="4.93" />
                         </svg>
                     ) : (
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
@@ -1302,34 +1652,20 @@ function OnlineSearchTab({ player, formatTime, onPlayNetease }: {
                     )}
                 </button>
             </div>
-
-            {results.length > 0 ? (
+            {searching ? (
+                <div className="music-empty"><div className="music-empty-text">搜索中...</div></div>
+            ) : results.length > 0 ? (
                 <div className="music-list">
                     {results.map((r, idx) => (
-                        <div key={r.id} className="music-song" style={{ animationDelay: `${Math.min(idx * 0.04, 0.5)}s` }} onClick={() => onPlayNetease(r)}>
-                            <div className="music-song-cover">
-                                {r.coverUrl ? <img src={r.coverUrl} alt="" /> : (
-                                    <div className="music-song-cover-placeholder">
-                                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></svg>
-                                    </div>
-                                )}
-                            </div>
-                            <div className="music-song-info">
-                                <div className="music-song-title">{r.name}</div>
-                                <div className="music-song-artist">{r.artists}{r.album ? ` · ${r.album}` : ""}</div>
-                            </div>
-                            <div className="music-song-duration">{formatTime(r.duration / 1000)}</div>
-                        </div>
+                        <NeteaseSongRow key={`${r.id}-${idx}`} song={r} index={idx} formatTime={formatTime} onPlay={onPlayNetease} />
                     ))}
                 </div>
-            ) : searching ? (
-                <div className="music-empty"><div className="music-empty-text">搜索中...</div></div>
             ) : (
                 <div className="music-empty">
                     <div className="music-empty-icon">
                         <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
                     </div>
-                    <div className="music-empty-text">搜索网易云音乐</div>
+                    <div className="music-empty-text">{searched ? "没有找到匹配的歌曲" : "搜索网易云音乐"}</div>
                 </div>
             )}
         </div>
@@ -1492,7 +1828,7 @@ function PlaylistsTab({ player, formatTime, onPlayNetease, onPlayAll, activePlay
                                 )}
                                 <div className="music-song-info">
                                     <div className="music-song-title">{r.name}</div>
-                                    <div className="music-song-artist">{r.artists}{r.album ? ` · ${r.album}` : ""}</div>
+                                    <div className="music-song-artist">{r.artists}{r.album ? ` · ${r.album}` : ""}{getTrackPlayCount(`netease_${r.id}`) > 0 ? ` · 播放 ${getTrackPlayCount(`netease_${r.id}`)} 次` : ""}</div>
                                 </div>
                                 <div className="music-song-duration">{formatTime(r.duration / 1000)}</div>
                             </div>

@@ -71,6 +71,34 @@ function describeTopUsage(appUsage: PerceptionStatusSnapshot["appUsage"]): strin
   return `今天在 ${text}`;
 }
 
+/** 正在听/刚听过的歌；太久以前暂停的就不提了。 */
+function describeNowPlaying(music: PerceptionStatusSnapshot["music"]): string {
+  const now = music?.nowPlaying;
+  if (!now?.title) return "";
+  const age = Date.now() - now.updatedAt;
+  if (!Number.isFinite(age) || age > 6 * 60 * 60 * 1000) return "";
+  const who = now.artist ? `（${now.artist}）` : "";
+  if (now.playing) return `正在听《${now.title}》${who}`;
+  return `刚在听《${now.title}》${who}`;
+}
+
+function describeMusicTop(music: PerceptionStatusSnapshot["music"], limit = 1): string {
+  const top = (music?.topTracks || []).filter(item => item.playCount > 0).slice(0, limit);
+  if (top.length === 0) return "";
+  return top
+    .map(item => `《${item.title}》听过 ${item.playCount} 次`)
+    .join("、");
+}
+
+function describeMusicFocus(status: PerceptionStatusSnapshot): string {
+  const parts: string[] = [];
+  const now = describeNowPlaying(status.music);
+  if (now) parts.push(now);
+  const top = describeMusicTop(status.music, 3);
+  if (top) parts.push(`最近：${top}`);
+  return parts.join("，");
+}
+
 /**
  * 生成一段设备状态速写。
  *
@@ -105,6 +133,11 @@ export function describeStatus(status: PerceptionStatusSnapshot): string {
   // 一次把十几项全念出来，角色会变成一块屏幕使用报告，而不是「瞥了一眼」。
   const usage = describeTopUsage(status.appUsage);
   if (usage) parts.push(usage);
+
+  const musicNow = describeNowPlaying(status.music);
+  if (musicNow) parts.push(musicNow);
+  const musicTop = describeMusicTop(status.music);
+  if (musicTop) parts.push(`最近${musicTop}`);
 
   if (parts.length === 0) return "";
   const age = formatSince(status.at);
@@ -199,6 +232,9 @@ export function describeStatusByFocus(status: PerceptionStatusSnapshot, focus?: 
     if (usage) parts.push(usage);
   } else if (key === "location" || key === "位置" || key === "地点") {
     if (status.location?.place) parts.push(`现在在${status.location.place}附近`);
+  } else if (key === "music" || key === "音乐" || key === "听歌" || key === "song") {
+    const musicText = describeMusicFocus(status);
+    if (musicText) parts.push(musicText);
   } else {
     return describeStatus(status);
   }

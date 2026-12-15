@@ -25,6 +25,8 @@ type ShellMusicBridge = {
     playFromMusicSearch?: (query: string) => string;
     hasLocalMusicPermission?: () => boolean;
     requestLocalMusicPermission?: () => boolean;
+    updateWebMusicSession?: (title: string, artist: string, album: string, durationMs: number, positionMs: number, playing: boolean) => boolean;
+    clearWebMusicSession?: () => boolean;
 };
 
 function bridge(): ShellMusicBridge | null {
@@ -36,6 +38,35 @@ function bridge(): ShellMusicBridge | null {
 
 export function isShellMusicAvailable(): boolean {
     return bridge() !== null;
+}
+
+/** 同步 Web 音乐播放器状态到 Android MediaSession（通知栏、锁屏、蓝牙/耳机媒体键）。 */
+export function updateWebMusicSession(input: {
+    title: string;
+    artist?: string;
+    album?: string;
+    durationMs: number;
+    positionMs: number;
+    playing: boolean;
+}): boolean {
+    const api = bridge();
+    if (!api?.updateWebMusicSession) return false;
+    try {
+        return api.updateWebMusicSession(
+            input.title,
+            input.artist || "",
+            input.album || "",
+            Math.max(0, Math.round(input.durationMs)),
+            Math.max(0, Math.round(input.positionMs)),
+            input.playing,
+        );
+    } catch {
+        return false;
+    }
+}
+
+export function clearWebMusicSession(): void {
+    try { bridge()?.clearWebMusicSession?.(); } catch { /* best effort */ }
 }
 
 /** 是否已被允许读取手机里的音频文件。老壳没有这个接口时按可用处理。 */

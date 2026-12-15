@@ -86,7 +86,7 @@ export const PERCEPTION_CAPABILITY_LABEL: Record<PerceptionCapability, string> =
 export const PERCEPTION_CAPABILITY_DESC: Record<PerceptionCapability, string> = {
   battery: "电量跌破阈值、开始或结束充电时告诉角色。",
   network: "在 WiFi 与移动网络之间切换时告诉角色（可作为「出门了」「到家了」的粗线索）。",
-  foregroundApp: "某个应用连续使用超过设定时长时告诉角色。需要开启无障碍服务。",
+  foregroundApp: "角色查岗时可读取当前正在使用的应用；连续使用提醒可通过无障碍服务实现，也可用「使用情况访问」读取当前应用。",
   location: "到达或离开某个位置时告诉角色。需要位置权限。",
   calendar: "日程开始前提醒。需要读取系统日历。",
   contacts: "来电或消息可识别为具体的人。需要读取联系人。",
@@ -215,6 +215,29 @@ export type PerceptionLogEntry = {
   skipped?: string;
 };
 
+/** 音乐播放状态（来自小手机内的音乐播放器，不需要额外权限）。 */
+export type MusicNowPlayingSnapshot = {
+  title: string;
+  artist: string;
+  playing: boolean;
+  positionSec: number;
+  durationSec: number;
+  updatedAt: number;
+};
+
+export type MusicPlayStatSnapshot = {
+  id: string;
+  title: string;
+  artist: string;
+  playCount: number;
+  lastPlayedAt: string;
+};
+
+export type MusicListeningSnapshot = {
+  nowPlaying: MusicNowPlayingSnapshot | null;
+  topTracks: MusicPlayStatSnapshot[];
+};
+
 /** 设备状态缓存：引擎每次采样后写入，供「注入 / 主动查询 / 云端同步」三处读取。 */
 export type PerceptionStatusSnapshot = {
   /** 采集时刻 */
@@ -247,6 +270,8 @@ export type PerceptionStatusSnapshot = {
    * 足够角色说句自然的话，指认门牌不是这个功能要的东西。
    */
   location: LocationSnapshot | null;
+  /** 本机音乐播放器的正在听/最近听歌统计；null = 还没有听歌记录。 */
+  music?: MusicListeningSnapshot | null;
 };
 
 /** 最近一觉（只回时长与起止，不含分期）。 */

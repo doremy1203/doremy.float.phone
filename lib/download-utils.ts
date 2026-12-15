@@ -26,6 +26,8 @@ type FloatShellBridge = {
     appendChunkedFile?: (token: string, base64Chunk: string) => boolean;
     finishChunkedFile?: (token: string) => boolean;
     abortChunkedFile?: (token: string) => void;
+    /** 只清理自动备份文件（ai-phone-backup-auto-*），保留最近 keep 份 */
+    pruneAutoBackups?: (keep: number) => number;
     /** 原生剪贴板兜底 */
     copyText?: (text: string) => boolean;
 };
@@ -39,6 +41,25 @@ function readFloatShellBridge(): FloatShellBridge | null {
 /** 是否运行在 android-shell 壳内（普通浏览器/iOS 均为 false）。 */
 export function isFloatShell(): boolean {
     return readFloatShellBridge() !== null;
+}
+
+/** 把 Blob 分块写入壳的系统下载目录；仅支持分块桥的壳返回 true。 */
+export async function saveBlobToDownloadsInShell(blob: Blob, filename: string): Promise<boolean> {
+    const bridge = readFloatShellBridge();
+    if (!bridge?.beginChunkedFile || !bridge.appendChunkedFile || !bridge.finishChunkedFile) return false;
+    return saveBlobInChunks(blob, filename, bridge);
+}
+
+/** 删除多余的自动备份，保留最近 keep 份；返回删除数量。 */
+export function pruneAutoBackupsInFloatShell(keep: number): number {
+    const bridge = readFloatShellBridge();
+    if (!bridge?.pruneAutoBackups) return 0;
+    try {
+        const count = Number(bridge.pruneAutoBackups(Math.max(1, Math.floor(keep))));
+        return Number.isFinite(count) && count > 0 ? count : 0;
+    } catch {
+        return 0;
+    }
 }
 
 /**

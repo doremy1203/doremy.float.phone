@@ -28,8 +28,14 @@ export type StudioWork = {
     coverRef?: string;
     coverMime?: string;
     coverPrompt?: string;
+    /** 用户手动上传/替换的封面；海绵同步不会覆盖这种封面。 */
+    coverManual?: boolean;
     /** 这首歌的歌词；翻唱优先存带时间戳的 LRC，播放器才能逐行滚动。 */
     lyrics?: string;
+    /** 从海绵音乐同步来的作品保留来源信息，后续同步用来去重和更新歌词/封面。 */
+    source?: "haimian";
+    sourceId?: string;
+    sourceVid?: string;
 };
 
 function readJson<T>(key: string): T | null {
@@ -102,13 +108,18 @@ export function listStudioWorks(): StudioWork[] {
             coverRef: typeof item.coverRef === "string" && item.coverRef ? item.coverRef : undefined,
             coverMime: typeof item.coverMime === "string" && item.coverMime ? item.coverMime : undefined,
             coverPrompt: typeof item.coverPrompt === "string" && item.coverPrompt ? item.coverPrompt : undefined,
+            coverManual: item.coverManual === true ? true : undefined,
             lyrics: typeof item.lyrics === "string" && item.lyrics ? item.lyrics : undefined,
+            source: item.source === "haimian" ? "haimian" as const : undefined,
+            sourceId: typeof item.sourceId === "string" && item.sourceId ? item.sourceId : undefined,
+            sourceVid: typeof item.sourceVid === "string" && item.sourceVid ? item.sourceVid : undefined,
         }];
     }).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 function writeWorks(works: StudioWork[]): void {
     writeJson(WORKS_KEY, works);
+    if (typeof window !== "undefined") window.dispatchEvent(new Event("music-studio-works-updated"));
 }
 
 /** 成品的扩展名：优先看响应头，其次看链接后缀；默认 mp3。 */
@@ -132,26 +143,44 @@ export async function addStudioWork(input: {
     audio: Blob;
     url: string;
     lyrics?: string;
+    id?: string;
+    createdAt?: number;
+    source?: StudioWork["source"];
+    sourceId?: string;
+    sourceVid?: string;
 }): Promise<StudioWork> {
     const mime = input.audio.type || "audio/mpeg";
     const mediaRef = await storeMediaBlob(input.audio, mime, "audio");
     await retainMediaRef(mediaRef, WORK_MEDIA_OWNER);
     const work: StudioWork = {
-        id: `work-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: input.id?.trim() || `work-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         kind: input.kind,
         title: input.title.trim() || "未命名",
         characterId: input.character.id,
         characterName: input.character.name,
         note: input.note.trim(),
-        createdAt: Date.now(),
+        createdAt: input.createdAt && Number.isFinite(input.createdAt) && input.createdAt > 0 ? input.createdAt : Date.now(),
         mediaRef,
         mime,
         extension: audioExtensionFor(mime, input.url),
         byteLength: input.audio.size,
         lyrics: input.lyrics?.trim() || undefined,
+        source: input.source,
+        sourceId: input.sourceId,
+        sourceVid: input.sourceVid,
     };
-    writeWorks([work, ...listStudioWorks()]);
+    writeWorks([work, ...listStudioWorks().filter((item) => item.id !== work.id)]);
     return work;
+}
+
+/** 同步时更新已有作品的文字/封面等元数据，不动音频文件本身。 */
+export function updateStudioWorkMetadata(workId: string, patch: Partial<Pick<StudioWork, "kind" | "title" | "characterId" | "characterName" | "note" | "lyrics" | "createdAt" | "source" | "sourceId" | "sourceVid">>): StudioWork | null {
+    const works = listStudioWorks();
+    const target = works.find((work) => work.id === workId);
+    if (!target) return null;
+    const next: StudioWork = { ...target, ...patch };
+    writeWorks(works.map((work) => work.id === workId ? next : work));
+    return next;
 }
 
 export async function removeStudioWork(workId: string): Promise<void> {
@@ -173,7 +202,7 @@ export async function loadStudioWorkAudio(work: StudioWork): Promise<Blob | null
 }
 
 /** 把角色生成的专辑封面挂到作品上；旧封面在换图后同步清理。 */
-export async function saveStudioWorkCover(workId: string, input: { blob: Blob; mimeType: string; prompt: string }): Promise<StudioWork | null> {
+export async function saveStudioWorkCover(workId: string, input: { blob: Blob; mimeType: string; prompt: string; manual?: boolean }): Promise<StudioWork | null> {
     const works = listStudioWorks();
     const target = works.find((work) => work.id === workId);
     if (!target) return null;
@@ -181,7 +210,8 @@ export async function saveStudioWorkCover(workId: string, input: { blob: Blob; m
     const coverRef = await storeMediaBlob(input.blob, mimeType, "image");
     const owner = `${WORK_MEDIA_OWNER}:${workId}`;
     await retainMediaRef(coverRef, owner);
-    const next: StudioWork = { ...target, coverRef, coverMime: mimeType, coverPrompt: input.prompt };
+    const coverManual = input.manual ?? /用户/.test(input.prompt || "");
+    const next: StudioWork = { ...target, coverRef, coverMime: mimeType, coverPrompt: input.prompt, coverManual };
     writeWorks(works.map((work) => work.id === workId ? next : work));
     // 图片按内容去重，可能和别处共用同一条媒体记录；只释放本作品的引用，再交给通用清理判断。
     if (target.coverRef && target.coverRef !== coverRef) {
@@ -195,6 +225,20 @@ export async function loadStudioWorkCover(work: StudioWork): Promise<Blob | null
     if (!work.coverRef) return null;
     const stored = await loadMediaBlob(work.coverRef);
     return stored?.blob ?? null;
+}
+
+/** 删除作品封面但保留作品音频与作品记录。 */
+export async function removeStudioWorkCover(workId: string): Promise<StudioWork | null> {
+    const works = listStudioWorks();
+    const target = works.find((work) => work.id === workId);
+    if (!target) return null;
+    if (!target.coverRef) return target;
+    const next: StudioWork = { ...target, coverRef: undefined, coverMime: undefined, coverPrompt: undefined, coverManual: undefined };
+    writeWorks(works.map((work) => work.id === workId ? next : work));
+    const owner = `${WORK_MEDIA_OWNER}:${workId}`;
+    await releaseMediaRef(target.coverRef, owner);
+    await deleteMediaRef(target.coverRef);
+    return next;
 }
 
 /**

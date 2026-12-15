@@ -9,6 +9,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -106,6 +107,11 @@ class MainActivity : AppCompatActivity() {
         const val ACTION_LOCAL_MUSIC_NEXT = "app.floatphone.shell.local_music_next"
         const val ACTION_LOCAL_MUSIC_PREV = "app.floatphone.shell.local_music_prev"
         const val ACTION_LOCAL_MUSIC_STOP = "app.floatphone.shell.local_music_stop"
+        const val WEB_MUSIC_NOTIF_ID = 10
+        const val ACTION_WEB_MUSIC_TOGGLE = "app.floatphone.shell.web_music_toggle"
+        const val ACTION_WEB_MUSIC_NEXT = "app.floatphone.shell.web_music_next"
+        const val ACTION_WEB_MUSIC_PREV = "app.floatphone.shell.web_music_prev"
+        const val ACTION_WEB_MUSIC_STOP = "app.floatphone.shell.web_music_stop"
         @Volatile var isForeground: Boolean = false
     private var lastSignaledPending = ""
             private set
@@ -245,6 +251,112 @@ class MainActivity : AppCompatActivity() {
     private var localMusicQueue: List<LocalMusicQueueItem> = emptyList()
     private var localMusicQueueIndex = -1
     private var localMusicSession: MediaSession? = null
+    private val localMusicProgressHandler = Handler(Looper.getMainLooper())
+    private val localMusicProgressTicker = Runnable {
+        if (localMusicPlayer?.isPlaying == true) updateLocalMusicMediaState()
+    }
+    private var localMusicFocusRequest: android.media.AudioFocusRequest? = null
+    private var legacyLocalMusicFocusHeld = false
+    private var localMusicResumeAfterFocus = false
+    private var webMusicSession: MediaSession? = null
+    private var webMusicTitle = ""
+    private var webMusicArtist = ""
+    private var webMusicAlbum = ""
+    private var webMusicDuration = 0L
+    private var webMusicPosition = 0L
+    private var webMusicPlaying = false
+    private var webMusicFocusRequest: android.media.AudioFocusRequest? = null
+    private var legacyWebMusicFocusHeld = false
+    private var webMusicResumeAfterFocus = false
+    private val webMusicFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                webMusicResumeAfterFocus = false
+                dispatchWebMusicControl("pause")
+                abandonWebMusicAudioFocus()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                webMusicResumeAfterFocus = webMusicPlaying
+                dispatchWebMusicControl("pause")
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> dispatchWebMusicControl("duck")
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                dispatchWebMusicControl("unduck")
+                if (webMusicResumeAfterFocus) {
+                    webMusicResumeAfterFocus = false
+                    dispatchWebMusicControl("play")
+                }
+            }
+            else -> Unit
+        }
+    }
+    private val localMusicFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        val player = localMusicPlayer
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                localMusicResumeAfterFocus = false
+                runCatching { if (player?.isPlaying == true) player.pause() }
+                abandonLocalMusicAudioFocus()
+                runCatching { updateLocalMusicMediaState() }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                localMusicResumeAfterFocus = player?.isPlaying == true
+                runCatching { if (player?.isPlaying == true) player.pause() }
+                runCatching { updateLocalMusicMediaState() }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> runCatching { player?.setVolume(0.25f, 0.25f) }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                runCatching { player?.setVolume(1f, 1f) }
+                if (localMusicResumeAfterFocus) {
+                    localMusicResumeAfterFocus = false
+                    runCatching { if (player != null && !player.isPlaying) player.start() }
+                    runCatching { updateLocalMusicMediaState() }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun requestLocalMusicAudioFocus(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        if (localMusicFocusRequest != null || legacyLocalMusicFocusHeld) return true
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setOnAudioFocusChangeListener(localMusicFocusListener, Handler(Looper.getMainLooper()))
+                .setWillPauseWhenDucked(false)
+                .build()
+            if (audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                localMusicFocusRequest = request
+                true
+            } else false
+        } else {
+            val result = audioManager.requestAudioFocus(localMusicFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            legacyLocalMusicFocusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            legacyLocalMusicFocusHeld
+        }
+    }
+
+    private fun abandonLocalMusicAudioFocus() {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        localMusicResumeAfterFocus = false
+        val request = localMusicFocusRequest
+        localMusicFocusRequest = null
+        val legacyHeld = legacyLocalMusicFocusHeld
+        legacyLocalMusicFocusHeld = false
+        runCatching {
+            when {
+                request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> audioManager.abandonAudioFocusRequest(request)
+                legacyHeld -> audioManager.abandonAudioFocus(localMusicFocusListener)
+                else -> Unit
+            }
+        }
+    }
     private data class LocalMusicQueueItem(val path: String, val title: String, val artist: String, val album: String, val duration: Long)
     private val localMusicActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -253,6 +365,10 @@ class MainActivity : AppCompatActivity() {
                 ACTION_LOCAL_MUSIC_NEXT -> playNextLocalMusicInternal()
                 ACTION_LOCAL_MUSIC_PREV -> playPreviousLocalMusicInternal()
                 ACTION_LOCAL_MUSIC_STOP -> stopLocalMusicInternal()
+                ACTION_WEB_MUSIC_TOGGLE -> dispatchWebMusicControl(if (webMusicPlaying) "pause" else "play")
+                ACTION_WEB_MUSIC_NEXT -> dispatchWebMusicControl("next")
+                ACTION_WEB_MUSIC_PREV -> dispatchWebMusicControl("previous")
+                ACTION_WEB_MUSIC_STOP -> dispatchWebMusicControl("stop")
             }
         }
     }
@@ -1402,11 +1518,16 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                     addAction(ACTION_LOCAL_MUSIC_NEXT)
                     addAction(ACTION_LOCAL_MUSIC_PREV)
                     addAction(ACTION_LOCAL_MUSIC_STOP)
+                    addAction(ACTION_WEB_MUSIC_TOGGLE)
+                    addAction(ACTION_WEB_MUSIC_NEXT)
+                    addAction(ACTION_WEB_MUSIC_PREV)
+                    addAction(ACTION_WEB_MUSIC_STOP)
                 },
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }
         pruneCachedSharedVideos()
+        runCatching { AutoBackupScheduler.ensureScheduled(this) }
         installNativeCrashRecorder()
 
         // If the previous launch never reached a successful main-page load, start in
@@ -1889,6 +2010,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
     private fun ensureLocalMusicSession(): MediaSession {
         localMusicSession?.let { return it }
         val session = MediaSession(this, "FloatLocalMusic")
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() { resumeLocalMusicInternal() }
             override fun onPause() { pauseLocalMusicInternal() }
@@ -1974,9 +2096,169 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             .addAction(Notification.Action.Builder(android.R.drawable.ic_media_next, "下一首", localMusicActionPending(ACTION_LOCAL_MUSIC_NEXT)).build())
             .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
         runCatching { getSystemService(NotificationManager::class.java).notify(LOCAL_MUSIC_NOTIF_ID, builder.build()) }
+        localMusicProgressHandler.removeCallbacks(localMusicProgressTicker)
+        if (playing) localMusicProgressHandler.postDelayed(localMusicProgressTicker, 1000L)
+    }
+
+    private fun dispatchWebMusicControl(action: String, positionMs: Long? = null) {
+        if (!::webView.isInitialized) return
+        val detail = JSONObject().put("action", action).apply {
+            if (positionMs != null) put("positionMs", positionMs)
+        }.toString()
+        runOnUiThread {
+            runCatching {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('float-native-media-control',{detail:$detail}))",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun ensureWebMusicSession(): MediaSession {
+        webMusicSession?.let { return it }
+        val session = MediaSession(this, "FloatWebMusic")
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() {
+                // WebView 里的 <audio> 自己会申请音频焦点；原生只转发媒体键，避免同进程两套焦点互抢。
+                dispatchWebMusicControl("play")
+            }
+            override fun onPause() {
+                dispatchWebMusicControl("pause")
+            }
+            override fun onSkipToNext() { dispatchWebMusicControl("next") }
+            override fun onSkipToPrevious() { dispatchWebMusicControl("previous") }
+            override fun onStop() { dispatchWebMusicControl("stop") }
+            override fun onSeekTo(pos: Long) { dispatchWebMusicControl("seek", pos) }
+        })
+        session.isActive = true
+        webMusicSession = session
+        return session
+    }
+
+    private fun webMusicActionPending(action: String): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        action.hashCode(),
+        Intent(action).setPackage(packageName),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun requestWebMusicAudioFocus(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        if (webMusicFocusRequest != null || legacyWebMusicFocusHeld) return true
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setOnAudioFocusChangeListener(webMusicFocusListener, Handler(Looper.getMainLooper()))
+                .setWillPauseWhenDucked(false)
+                .build()
+            if (audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                webMusicFocusRequest = request
+                true
+            } else false
+        } else {
+            val result = audioManager.requestAudioFocus(webMusicFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            legacyWebMusicFocusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            legacyWebMusicFocusHeld
+        }
+    }
+
+    private fun abandonWebMusicAudioFocus() {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        webMusicResumeAfterFocus = false
+        val request = webMusicFocusRequest
+        webMusicFocusRequest = null
+        val legacyHeld = legacyWebMusicFocusHeld
+        legacyWebMusicFocusHeld = false
+        runCatching {
+            when {
+                request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> audioManager.abandonAudioFocusRequest(request)
+                legacyHeld -> audioManager.abandonAudioFocus(webMusicFocusListener)
+                else -> Unit
+            }
+        }
+    }
+
+    private fun updateWebMusicMediaStateInternal() {
+        if (webMusicTitle.isBlank()) {
+            clearWebMusicSessionInternal()
+            return
+        }
+        val session = ensureWebMusicSession()
+        session.isActive = true
+        runCatching { localMusicSession?.isActive = false }
+        runCatching { getSystemService(NotificationManager::class.java).cancel(LOCAL_MUSIC_NOTIF_ID) }
+        session.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, webMusicTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, webMusicArtist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, webMusicAlbum)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, webMusicDuration)
+                .build(),
+        )
+        session.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE
+                        or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                        or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP,
+                )
+                .setState(
+                    if (webMusicPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    webMusicPosition,
+                    if (webMusicPlaying) 1f else 0f,
+                )
+                .build(),
+        )
+        ensureLocalMusicChannel()
+        val subtitle = listOf(webMusicArtist, webMusicAlbum).filter { it.isNotBlank() }.joinToString(" · ")
+        val builder = Notification.Builder(this, CH_LOCAL_MUSIC)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(webMusicTitle)
+            .setContentText(subtitle)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    1,
+                    Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+            .setOngoing(webMusicPlaying)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_previous, "上一首", webMusicActionPending(ACTION_WEB_MUSIC_PREV)).build())
+            .addAction(
+                Notification.Action.Builder(
+                    if (webMusicPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                    if (webMusicPlaying) "暂停" else "播放",
+                    webMusicActionPending(ACTION_WEB_MUSIC_TOGGLE),
+                ).build(),
+            )
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_next, "下一首", webMusicActionPending(ACTION_WEB_MUSIC_NEXT)).build())
+            .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
+        runCatching {
+            getSystemService(NotificationManager::class.java).notify(WEB_MUSIC_NOTIF_ID, builder.build())
+        }
+    }
+
+    private fun clearWebMusicSessionInternal() {
+        webMusicPlaying = false
+        runCatching { webMusicSession?.isActive = false }
+        runCatching { webMusicSession?.release() }
+        webMusicSession = null
+        runCatching { getSystemService(NotificationManager::class.java).cancel(WEB_MUSIC_NOTIF_ID) }
+        if (localMusicTitle.isNotBlank()) runCatching { updateLocalMusicMediaState() }
     }
 
     private fun releaseLocalMusicPlayer(keepMetadata: Boolean = false) {
+        localMusicProgressHandler.removeCallbacks(localMusicProgressTicker)
         runCatching {
             localMusicPlayer?.let { player ->
                 if (player.isPlaying) player.stop()
@@ -2011,6 +2293,10 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         )
         player.setDataSource(item.path)
         player.prepare()
+        if (!requestLocalMusicAudioFocus()) {
+            player.release()
+            return
+        }
         player.start()
         player.setOnCompletionListener { playNextLocalMusicInternal(auto = true) }
         localMusicPlayer = player
@@ -2049,12 +2335,14 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
     private fun pauseLocalMusicInternal(): Boolean {
         val player = localMusicPlayer ?: return false
         runCatching { if (player.isPlaying) player.pause() }
+        abandonLocalMusicAudioFocus()
         updateLocalMusicMediaState()
         return true
     }
 
     private fun resumeLocalMusicInternal(): Boolean {
         val player = localMusicPlayer ?: return false
+        if (!requestLocalMusicAudioFocus()) return false
         runCatching { if (!player.isPlaying) player.start() }
         updateLocalMusicMediaState()
         return true
@@ -2062,13 +2350,17 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
     private fun stopLocalMusicInternal() {
         releaseLocalMusicPlayer(keepMetadata = true)
+        abandonLocalMusicAudioFocus()
         runCatching { updateLocalMusicMediaState() }
         runCatching { getSystemService(NotificationManager::class.java).cancel(LOCAL_MUSIC_NOTIF_ID) }
     }
     override fun onDestroy() {
         runCatching { abandonCallAudioFocusInternal() }
+        localMusicProgressHandler.removeCallbacks(localMusicProgressTicker)
         runCatching { unregisterReceiver(localMusicActionReceiver) }
+        runCatching { clearWebMusicSessionInternal() }
         runCatching { releaseLocalMusicPlayer() }
+        runCatching { abandonLocalMusicAudioFocus() }
         runCatching { localMusicSession?.release(); localMusicSession = null }
         runCatching { destroySurveyAgentView() }
         HarnessAgent.stop()
@@ -2270,6 +2562,46 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         fun acknowledgeDualPetEvents(idsJson: String): Boolean =
             isTrustedShellPage() && DualPetOverlayService.acknowledgePendingEvents(this@MainActivity, idsJson)
 
+
+        // ── Web 音乐播放器：同步 Android MediaSession / 锁屏与蓝牙播控 ──
+
+        @JavascriptInterface
+        fun updateWebMusicSession(
+            title: String,
+            artist: String,
+            album: String,
+            durationMs: Long,
+            positionMs: Long,
+            playing: Boolean,
+        ): Boolean {
+            if (!isTrustedShellPage()) return false
+            runOnUiThread {
+                webMusicTitle = title.take(200)
+                webMusicArtist = artist.take(200)
+                webMusicAlbum = album.take(200)
+                webMusicDuration = durationMs.coerceAtLeast(0L)
+                webMusicPosition = positionMs.coerceAtLeast(0L)
+                webMusicPlaying = playing
+                // 音频焦点的申请/释放交给 WebView 自己的 <audio>；这里只同步 MediaSession 和通知，
+                // 否则同进程会互相触发 AUDIOFOCUS_LOSS 并把网页播放器立刻暂停。
+                updateWebMusicMediaStateInternal()
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun clearWebMusicSession(): Boolean {
+            if (!isTrustedShellPage()) return false
+            runOnUiThread {
+                webMusicTitle = ""
+                webMusicArtist = ""
+                webMusicAlbum = ""
+                webMusicDuration = 0L
+                webMusicPosition = 0L
+                clearWebMusicSessionInternal()
+            }
+            return true
+        }
 
         // ── 本地音乐：MediaStore 搜索 + 内置播放器播放（角色工具用） ──
 
@@ -2999,6 +3331,11 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         fun appLockReveal(): String =
             if (isTrustedShellPage()) JSONObject().put("ok", true).put("password", PlayfulAppLockService.reveal(this@MainActivity)).toString()
             else JSONObject().put("ok", false).put("reason", "untrusted").toString()
+
+        @JavascriptInterface
+        fun appLockConsumeTrustEvents(): String =
+            if (isTrustedShellPage()) PlayfulAppLockService.consumeTrustEvents(this@MainActivity)
+            else "[]"
 
         /** 长时段定时锁机：到点由原生闹钟启动，Float 没开也能锁。 */
         @JavascriptInterface
@@ -3928,6 +4265,47 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             runCatching { synchronized(session) { session.stream.close() } }
             session.uri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
             session.file?.delete()
+        }
+
+        /** 只清理自动备份文件（ai-phone-backup-auto-*），保留最近 keep 份；手动备份不碰。 */
+        @JavascriptInterface
+        fun pruneAutoBackups(keep: Int): Int {
+            if (!isTrustedShellPage()) return 0
+            val keepCount = keep.coerceIn(1, 10)
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                    val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME)
+                    val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                    val args = arrayOf("ai-phone-backup-auto-%")
+                    val order = "${MediaStore.Downloads.DATE_ADDED} ASC"
+                    val entries = mutableListOf<Pair<Long, String>>()
+                    contentResolver.query(collection, projection, selection, args, order)?.use { cursor ->
+                        val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                        val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                        while (cursor.moveToNext()) entries.add(cursor.getLong(idIndex) to cursor.getString(nameIndex))
+                    }
+                    if (entries.size <= keepCount) return@runCatching 0
+                    var deleted = 0
+                    for ((id, _) in entries.dropLast(keepCount)) {
+                        val uri = ContentUris.withAppendedId(collection, id)
+                        if (contentResolver.delete(uri, null, null) > 0) deleted += 1
+                    }
+                    deleted
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    val files = (dir.listFiles() ?: emptyArray())
+                        .filter { it.isFile && it.name.startsWith("ai-phone-backup-auto-") && it.name.endsWith(".zip") }
+                        .sortedBy { it.lastModified() }
+                    if (files.size <= keepCount) return@runCatching 0
+                    var deleted = 0
+                    for (file in files.dropLast(keepCount)) {
+                        if (file.delete()) deleted += 1
+                    }
+                    deleted
+                }
+            }.getOrDefault(0)
         }
 
         /**

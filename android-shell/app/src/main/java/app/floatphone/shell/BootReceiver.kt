@@ -19,6 +19,7 @@ class BootReceiver : BroadcastReceiver() {
                 runCatching { NativeRealityStateMonitor.restore(context) }
                 runCatching { NativeRealityDelayManager.restore(context) }
                 runCatching { PlayfulAppLockScheduler.restore(context) }
+                runCatching { AutoBackupScheduler.restore(context) }
                 // An app update kills the foreground lock service; the persisted lock
                 // otherwise disappears until the next reboot.
                 if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
@@ -42,6 +43,7 @@ class BootReceiver : BroadcastReceiver() {
                 runCatching { FocusLockScheduler.restore(context) }
                 runCatching { DndAutoRestore.restore(context) }
                 runCatching { FocusOverlayService.restore(context) }
+                runCatching { AutoBackupScheduler.restore(context) }
                 runCatching { FocusWidgetProvider.pushAll(context) }
             }
         }

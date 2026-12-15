@@ -115,8 +115,8 @@ export function buildCapabilityRows(): CapabilityRow[] {
     const pureWeb: PerceptionCapability[] = ["returnToPhone", "lifeRhythm"];
     const nativeSupported = pureWeb.includes(id) ? true : native[id] === true;
     let missingRequirement = "";
-    if (id === "foregroundApp" && nativeSupported && !accessibility) {
-      missingRequirement = "需要开启无障碍服务";
+    if (id === "foregroundApp" && nativeSupported && !accessibility && native.usageStatsGranted !== true) {
+      missingRequirement = "需要开启无障碍服务，或授予「使用情况访问」权限";
     }
     if (id === "steps" && !nativeSupported) {
       missingRequirement = "需要重编 APK（当前壳版本未提供步数）";

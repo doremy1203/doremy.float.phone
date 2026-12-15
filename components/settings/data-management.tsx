@@ -63,7 +63,8 @@ import {
   type MediaMaintenanceState,
 } from "@/lib/media-maintenance";
 import { clearStorageCategory, scanStorageSpace, type StorageCategoryId, type StorageCategoryStat } from "@/lib/storage-space";
-import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
+import { isAndroidBrowser, isFloatShell, isIOSBrowser } from "@/lib/download-utils";
+import { formatAutoBackupTime, loadAutoBackupState, runAutoBackup, saveAutoBackupState, type AutoBackupState } from "@/lib/auto-backup";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
@@ -320,11 +321,42 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [spaceScanDetail, setSpaceScanDetail] = useState<string | null>(null);
   const [spaceClearPending, setSpaceClearPending] = useState<StorageCategoryStat | null>(null);
   const [spaceClearRange, setSpaceClearRange] = useState<number>(30);
+  const [autoBackup, setAutoBackup] = useState<AutoBackupState>(() => loadAutoBackupState());
+  const [autoBackupBusy, setAutoBackupBusy] = useState(false);
+  const shellAvailable = isFloatShell();
 
   useEffect(() => {
     setCloudConfig(loadCloudBackupConfig());
     setCloudState(loadCloudBackupState());
+    setAutoBackup(loadAutoBackupState());
   }, []);
+
+  const updateAutoBackup = (patch: Partial<AutoBackupState>) => {
+    setAutoBackup((current) => {
+      const next = { ...current, ...patch };
+      saveAutoBackupState(next);
+      return next;
+    });
+  };
+
+  const backupLocallyNow = async () => {
+    if (autoBackupBusy) return;
+    setAutoBackupBusy(true);
+    try {
+      const result = await runAutoBackup({ force: true, reason: "manual-settings" });
+      setAutoBackup(loadAutoBackupState());
+      if (!result.ok) {
+        onNotice?.(result.error ? `本机备份失败：${result.error}` : "当前环境不支持本机自动备份，请使用下面的导出备份。");
+      } else {
+        onNotice?.(`本机备份完成：${result.filename || "已写入手机 Download 目录"}。`);
+      }
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : "本机备份失败。");
+      setAutoBackup(loadAutoBackupState());
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
 
   useEffect(() => {
     setMediaConfig(loadMediaMaintenanceConfig());
@@ -667,6 +699,65 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <span className="menu-right">
               <Toggle checked={Boolean(persisted)} onChange={handlePersistToggle} disabled={!persistSupported || Boolean(busy && !persisted)} />
             </span>
+          </div>
+          <div className="menu-item data-readonly-item">
+            <DataSettingsIcon icon={HardDrive} color={BINDING_ACCENTS.memory} />
+            <div className="menu-label-group">
+              <span className="menu-label">本机自动备份</span>
+              <span className="menu-desc">
+                {shellAvailable
+                  ? `自动生成完整备份并保存到手机 Download 目录（ai-phone-backup-auto-*.zip），只保留最近 ${autoBackup.keep} 份。`
+                  : "需要在 Float 悬浮壳 App 内使用；浏览器环境请用下方导出备份。"}
+              </span>
+            </div>
+            <span className="menu-right">
+              <Toggle checked={autoBackup.enabled} onChange={(checked) => updateAutoBackup({ enabled: checked })} disabled={!shellAvailable} />
+            </span>
+          </div>
+          <div className="data-cloud-options">
+            <label className="data-cloud-field">
+              <span className="menu-desc ml-1">备份间隔</span>
+              <Select value={String(autoBackup.intervalHours)} onChange={(event) => updateAutoBackup({ intervalHours: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
+                <option value="6">每 6 小时</option>
+                <option value="12">每 12 小时</option>
+                <option value="24">每天</option>
+                <option value="72">每 3 天</option>
+                <option value="168">每周</option>
+              </Select>
+            </label>
+            <label className="data-cloud-field">
+              <span className="menu-desc ml-1">保留份数</span>
+              <Select value={String(autoBackup.keep)} onChange={(event) => updateAutoBackup({ keep: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
+                <option value="2">2 份</option>
+                <option value="3">3 份</option>
+                <option value="5">5 份</option>
+                <option value="10">10 份</option>
+              </Select>
+            </label>
+          </div>
+          <div className="menu-item data-readonly-item">
+            <div className="menu-label-group">
+              <span className="menu-label">最近本机备份</span>
+              <span className="menu-desc">
+                {autoBackup.lastStatus === "running"
+                  ? "正在备份…"
+                  : autoBackup.lastStatus === "error" && autoBackup.lastError
+                    ? `上次失败：${autoBackup.lastError}`
+                    : autoBackup.lastBackupAt
+                      ? `${formatAutoBackupTime(autoBackup.lastBackupAt)}${autoBackup.lastFile ? ` · ${autoBackup.lastFile}` : ""}`
+                      : "还没有备份过"}
+              </span>
+            </div>
+            <div className="menu-right data-inline-actions">
+              <button
+                type="button"
+                className={`ui-btn ui-btn-outline py-1 px-3 ts-12 ${autoBackupBusy ? "is-busy" : ""}`}
+                onClick={() => void backupLocallyNow()}
+                disabled={!shellAvailable || autoBackupBusy || Boolean(busy)}
+              >
+                {autoBackupBusy ? <Loader2 size={14} className="animate-spin" /> : "立即备份"}
+              </button>
+            </div>
           </div>
         </div>
       </div>

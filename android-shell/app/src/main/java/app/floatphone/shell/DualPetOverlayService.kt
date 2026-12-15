@@ -564,7 +564,9 @@ class DualPetOverlayService : Service() {
         syncApologyPrompt(config)
         // Coming together is a movement; everything else stays exactly where it is.
         if (!wasInContact && interacting) {
-            main.postDelayed({ animatePetsTogether() }, 60L)
+            // If the pair is already close, or follow mode is enabled, interact where
+            // the user left them instead of pulling them to the screen's default spot.
+            main.postDelayed({ animatePetsTogether(keepPlace = shouldKeepInteractionPlace()) }, 60L)
         } else if (interacting && contactOverlap(config) != oldOverlap) {
             // Still together, but the pose changed: a hug ends in holding hands. The
             // spacing follows the new pose, as it does in the page, instead of
@@ -596,9 +598,9 @@ class DualPetOverlayService : Service() {
         if (!stage.ready) return false
         val screen = resources.displayMetrics
         val size = dp(KISS_STAGE_DP * scale)
-        val stageX = ((screen.widthPixels - size) / 2).coerceAtLeast(0)
+        val stageX = interactionStageX(size)
         // The drawn pair leaves ~10% empty canvas under the feet; lift the stage so they stand on the pets' line.
-        val stageY = if (position == "bottom") (screen.heightPixels - size - dp(7f)).coerceAtLeast(0) else dp(9f)
+        val stageY = interactionStageY(size, position, 7)
         stage.stageLeft = stageX; stage.stageTop = stageY; stage.stageSide = size
         // Full-screen and touchable: the pair can be dragged anywhere on the page, and
         // a touchable window keeps alpha 1 (pass-through overlays are capped at 80%).
@@ -627,8 +629,8 @@ class DualPetOverlayService : Service() {
         if (!stage.ready) return false
         val screen = resources.displayMetrics
         val size = dp(KISS_STAGE_DP * scale)
-        val stageX = ((screen.widthPixels - size) / 2).coerceAtLeast(0)
-        val stageY = if (position == "bottom") (screen.heightPixels - size - dp(7f)).coerceAtLeast(0) else dp(9f)
+        val stageX = interactionStageX(size)
+        val stageY = interactionStageY(size, position, 7)
         stage.stageLeft = stageX; stage.stageTop = stageY; stage.stageSide = size
         // Full-screen and touchable, exactly like the kiss stage.
         val artLp = WindowManager.LayoutParams(screen.widthPixels, screen.heightPixels, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -655,8 +657,15 @@ class DualPetOverlayService : Service() {
         val fit = minOf(maxWidth / bitmap.width.toFloat(), maxHeight / bitmap.height.toFloat())
         val width = (bitmap.width * fit).roundToInt().coerceAtLeast(dp(60f))
         val height = (bitmap.height * fit).roundToInt().coerceAtLeast(dp(40f))
-        val x = ((screen.widthPixels - width) / 2).coerceAtLeast(0)
-        val y = if (position == "bottom") (screen.heightPixels - height - dp(20f)).coerceAtLeast(0) else dp(22f)
+        val keepPlace = shouldKeepInteractionPlace()
+        val x = if (keepPlace) {
+            (petX("user") + spriteSide() / 2 - width / 2).coerceIn(0, (screen.widthPixels - width).coerceAtLeast(0))
+        } else ((screen.widthPixels - width) / 2).coerceAtLeast(0)
+        val defaultY = if (position == "bottom") (screen.heightPixels - height - dp(20f)).coerceAtLeast(0) else dp(22f)
+        val y = if (keepPlace) {
+            val userY = petY("user") + spriteSide() / 2 - height / 2
+            userY.coerceIn(0, (screen.heightPixels - height).coerceAtLeast(0))
+        } else defaultY
         val view = ImageView(this).apply {
             setImageBitmap(bitmap)
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -869,10 +878,24 @@ class DualPetOverlayService : Service() {
         if (interacting) {
             val overlap = contactOverlap(config)
             pairOverlap = overlap
-            roleSpriteX = (width / 2 - side + overlap / 2).coerceAtLeast(0)
-            userSpriteX = (width / 2 - overlap / 2).coerceAtMost(width - side)
-            roleSpriteY = if (config.optString("interactionPosition", "auto") == "bottom") (height - side - dp(20f)).coerceAtLeast(0) else dp(22f)
-            userSpriteY = roleSpriteY
+            val position = config.optString("interactionPosition", "auto")
+            val keepPlace = position == "auto" || config.optBoolean("followWhileHolding", false)
+            if (keepPlace) {
+                // 自动/原地互动以用户小人为锚点：用户留在原处，角色走到 TA 身旁。
+                val userX = prefs.getInt("user_x", (width - side - dp(10f)).coerceAtLeast(0)).coerceIn(0, (width - side).coerceAtLeast(0))
+                val roleBefore = prefs.getInt("role_x", dp(10f)).coerceIn(0, (width - side).coerceAtLeast(0))
+                roleSpriteX = userAnchoredRoleX(userX, roleBefore, side, overlap, width)
+                userSpriteX = userX
+                val roleY = prefs.getInt("role_y", prefs.getInt("idle_y", (height - side - dp(22f)).coerceAtLeast(0))).coerceIn(0, (height - side).coerceAtLeast(0))
+                val userY = prefs.getInt("user_y", roleY).coerceIn(0, (height - side).coerceAtLeast(0))
+                roleSpriteY = userY
+                userSpriteY = userY
+            } else {
+                roleSpriteX = (width / 2 - side + overlap / 2).coerceAtLeast(0)
+                userSpriteX = (width / 2 - overlap / 2).coerceAtMost(width - side)
+                roleSpriteY = if (position == "bottom") (height - side - dp(20f)).coerceAtLeast(0) else dp(22f)
+                userSpriteY = roleSpriteY
+            }
         } else {
             pairOverlap = 0
             // Default order: role on the left, user on the right. Persisted manual
@@ -1059,6 +1082,46 @@ class DualPetOverlayService : Service() {
         }
     }
 
+    private fun shouldKeepInteractionPlace(): Boolean {
+        val config = readConfig()
+        // 自动模式永远以用户小人为锚点原地互动，不再要求先靠在一起/牵手/开跟随。
+        if (config.optString("interactionPosition", "auto") == "auto") return true
+        if (config.optBoolean("followWhileHolding", false)) return true
+        // Stored pet coordinates survive removePets(), so this also works when a
+        // kiss/hug/custom stage replaces the normal pet windows in the same frame.
+        return abs(petX("role") - petX("user")) <= dp(200f * scale)
+    }
+
+    /** 角色在用户小人身旁的位置：优先保持当前左右关系，贴边放不下时换到另一侧。 */
+    private fun userAnchoredRoleX(userX: Int, preferredRoleX: Int, side: Int, overlap: Int, width: Int): Int {
+        val maxX = (width - side).coerceAtLeast(0)
+        val canLeft = userX >= side - overlap
+        val canRight = userX <= maxX - (side - overlap)
+        val preferLeft = preferredRoleX <= userX
+        val placeLeft = if (preferLeft) (canLeft || !canRight) else !canRight
+        val target = if (placeLeft) userX - side + overlap else userX + side - overlap
+        return target.coerceIn(0, maxX)
+    }
+
+    /** 互动舞台的横向位置：原地互动时对准用户小人中心，其他情况仍居中。 */
+    private fun interactionStageX(size: Int): Int {
+        val screen = resources.displayMetrics
+        if (!shouldKeepInteractionPlace()) return ((screen.widthPixels - size) / 2).coerceAtLeast(0)
+        val center = petX("user") + spriteSide() / 2
+        return (center - size / 2).coerceIn(0, (screen.widthPixels - size).coerceAtLeast(0))
+    }
+
+    /** Where an interaction stage should sit vertically. When keeping place,
+     *  keep the stage at the user's pet height instead of jumping to the top/bottom. */
+    private fun interactionStageY(size: Int, position: String, offset: Int): Int {
+        val screen = resources.displayMetrics
+        val fallback = if (position == "bottom") (screen.heightPixels - size - dp(offset.toFloat())).coerceAtLeast(0)
+        else dp(if (offset > 0) offset.toFloat() else 9f)
+        if (!shouldKeepInteractionPlace()) return fallback
+        val userY = petY("user")
+        return userY.coerceIn(0, (screen.heightPixels - size).coerceAtLeast(0))
+    }
+
     /** Slides both pets to where they should be; the link follows while they move. */
     private fun slidePair(roleX: Int, roleY: Int, userX: Int, userY: Int, durationMs: Long, easing: android.animation.TimeInterpolator) {
         roleParams ?: return
@@ -1079,8 +1142,8 @@ class DualPetOverlayService : Service() {
         }
     }
 
-    /** Slides the pair together. With `keepPlace` they meet where they already are
-     *  (hands touched by dragging); otherwise at the configured interaction spot. */
+    /** Slides the pair together. With `keepPlace` the user stays exactly where it
+     *  is and the role walks up beside it; otherwise at the configured spot. */
     private fun animatePetsTogether(keepPlace: Boolean = false) {
         val role = roleParams; val user = userParams
         if (user == null || role == null || userView == null || roleView == null) { removePets(); showPets(); return }
@@ -1089,11 +1152,18 @@ class DualPetOverlayService : Service() {
         val side = spriteSide()
         val overlap = contactOverlap(config)
         pairOverlap = overlap
-        val pairCenter = (petX("role") + petX("user")) / 2 + side / 2
-        val centerX = if (keepPlace) pairCenter.coerceIn(side / 2, (screen.widthPixels - side / 2).coerceAtLeast(side / 2)) else screen.widthPixels / 2
-        val targetRoleX = (centerX - side + overlap / 2).coerceIn(0, (screen.widthPixels - side).coerceAtLeast(0))
-        val targetUserX = (centerX - overlap / 2).coerceIn(0, (screen.widthPixels - side).coerceAtLeast(0))
-        val targetY = if (keepPlace) ((petY("role") + petY("user")) / 2).coerceIn(0, (screen.heightPixels - side).coerceAtLeast(0))
+        val maxX = (screen.widthPixels - side).coerceAtLeast(0)
+        val targetUserX: Int
+        val targetRoleX: Int
+        if (keepPlace) {
+            targetUserX = petX("user").coerceIn(0, maxX)
+            targetRoleX = userAnchoredRoleX(targetUserX, petX("role"), side, overlap, screen.widthPixels)
+        } else {
+            val centerX = screen.widthPixels / 2
+            targetRoleX = (centerX - side + overlap / 2).coerceIn(0, maxX)
+            targetUserX = (centerX - overlap / 2).coerceIn(0, maxX)
+        }
+        val targetY = if (keepPlace) petY("user").coerceIn(0, (screen.heightPixels - side).coerceAtLeast(0))
             else if (config.optString("interactionPosition", "auto") == "bottom") (screen.heightPixels - side - dp(20f)).coerceAtLeast(0) else dp(22f)
         slidePair(targetRoleX, targetY, targetUserX, targetY, 460L, DecelerateInterpolator(1.35f))
     }

@@ -890,10 +890,11 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const historyMarkerPrompt = preset
         ? preset.prompts.find(p => p.marker && (p.identifier === "shortTermMemory" || p.identifier === "chatHistory"))
         : undefined;
-    // 条目存在且开启才注入；条目被关闭或预设中没有该条目都不注入（没有就没有）。
-    // 仅在完全未选择预设、或调用方声明历史必须带上时，保持注入兜底。
+    // 预设显式关闭 shortTermMemory/chatHistory 时不注入；但空预设/自定义预设里
+    // 根本没有这个标记时必须保留历史兜底，否则角色看不到用户的任何消息。
     const historyInjectionEnabled = input.alwaysInjectHistory === true || !preset
-        || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
+        || !historyMarkerPrompt
+        || isPromptEnabled(historyMarkerPrompt, preset.prompt_order);
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
 
     if (!historyInjectionEnabled) {

@@ -74,8 +74,11 @@ class PlayfulAppLockService : Service() {
             stopLock()
             return START_NOT_STICKY
         }
+        val wasRunning = prefs.getBoolean("running", false)
+        val startedAt = if (wasRunning && prefs.getLong("startedAt", 0L) > 0L) prefs.getLong("startedAt", 0L) else System.currentTimeMillis()
         prefs.edit()
             .putBoolean("running", true)
+            .putLong("startedAt", startedAt)
             .putString("target", target)
             .putString("targets", incomingTargets)
             .putString("labels", intent?.getStringExtra("labels") ?: prefs.getString("labels", "{}") ?: "{}")
@@ -110,6 +113,12 @@ class PlayfulAppLockService : Service() {
                 prefs.edit().putLong("expiresAt", expiresAt).apply()
             }
             if (expiresAt > 0L && now >= expiresAt) {
+                val charId = prefs.getString("charId", "") ?: ""
+                val startedAt = prefs.getLong("startedAt", 0L)
+                if (charId.isNotBlank()) {
+                    val minutes = if (startedAt > 0L) ((expiresAt - startedAt) / 60_000L).toInt().coerceAtLeast(0) else 0
+                    recordTrustEvent(this@PlayfulAppLockService, "lock_complete", charId, minutes)
+                }
                 stopLock()
                 return
             }
@@ -236,6 +245,7 @@ class PlayfulAppLockService : Service() {
             .remove("label")
             .remove("avatar")
             .remove("style")
+            .remove("startedAt")
             .apply()
         PlayfulLockActivity.dismissCurrent()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -496,14 +506,51 @@ class PlayfulAppLockService : Service() {
         }
 
         fun stop(context: Context): JSONObject {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val wasRunning = prefs.getBoolean("running", false)
+            val charId = prefs.getString("charId", "") ?: ""
+            val expiresAt = prefs.getLong("expiresAt", 0L)
+            val startedAt = prefs.getLong("startedAt", 0L)
+            if (wasRunning && charId.isNotBlank()) {
+                if (expiresAt > 0L && now >= expiresAt) {
+                    val minutes = if (startedAt > 0L) ((expiresAt - startedAt) / 60_000L).toInt().coerceAtLeast(0) else 0
+                    recordTrustEvent(context, "lock_complete", charId, minutes)
+                } else {
+                    recordTrustEvent(context, "lock_early", charId, 0)
+                }
+            }
             context.startService(Intent(context, PlayfulAppLockService::class.java).putExtra("action", "stop"))
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            prefs.edit()
                 .putBoolean("running", false)
                 .putLong("expiresAt", 0L)
                 .putLong("passUntil", 0L)
                 .remove("password")
+                .remove("startedAt")
                 .apply()
             return JSONObject().put("ok", true)
+        }
+
+        private fun recordTrustEvent(context: Context, type: String, charId: String, minutes: Int) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val array = runCatching { JSONArray(prefs.getString("trust_pending_events", "[]") ?: "[]") }.getOrElse { JSONArray() }
+            val event = JSONObject()
+                .put("id", "evt_" + System.currentTimeMillis().toString(36) + "_" + (Math.random() * 1_000_000).toLong().toString(36))
+                .put("type", type)
+                .put("charId", charId)
+                .put("minutes", minutes)
+                .put("at", System.currentTimeMillis())
+            array.put(event)
+            val trimmed = JSONArray()
+            for (i in maxOf(0, array.length() - 50) until array.length()) trimmed.put(array.opt(i))
+            prefs.edit().putString("trust_pending_events", trimmed.toString()).apply()
+        }
+
+        fun consumeTrustEvents(context: Context): String {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val events = prefs.getString("trust_pending_events", "[]") ?: "[]"
+            prefs.edit().remove("trust_pending_events").apply()
+            return events
         }
 
         fun temporaryPass(context: Context, minutes: Int): JSONObject {
@@ -532,6 +579,7 @@ class PlayfulAppLockService : Service() {
                 .put("charId", p.getString("charId", "") ?: "")
                 .put("charName", p.getString("charName", "") ?: "")
                 .put("expiresAt", p.getLong("expiresAt", 0L))
+                .put("startedAt", p.getLong("startedAt", 0L))
                 .put("passUntil", p.getLong("passUntil", 0L))
                 .put("usageStatsAccess", usageAccess)
                 .put("accessibilityFallbackAvailable", fallbackPackage.isNotBlank())

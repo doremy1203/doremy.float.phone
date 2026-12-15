@@ -1057,9 +1057,13 @@ function normalizeChatSessions(sessions: ChatSession[]): NormalizedSessionList {
             _contactsCache,
             new Set(loadCharacters().map(character => character.id)),
         );
-        const item = id === session.id && contactId === session.contactId && characterId === session.characterId
+        // 私聊会话的 contactId 历史上既可能是 Character.id 也可能是 ChatContact.id。
+        // 统一落成 Character.id，旧版消息列表、头像解析以及后续新功能都只认这一种；
+        // 联系人表仍保留 contact_... 记录，不影响添加/删除联系人。
+        const normalizedContactId = !session.isGroup && characterId ? characterId : contactId;
+        const item = id === session.id && normalizedContactId === session.contactId && characterId === session.characterId
             ? session
-            : { ...session, id, contactId, ...(characterId ? { characterId } : {}) };
+            : { ...session, id, contactId: normalizedContactId, ...(characterId ? { characterId } : {}) };
         if (!characterId && "characterId" in item) delete (item as ChatSession).characterId;
         const existing = byId.get(id);
         if (!existing) {

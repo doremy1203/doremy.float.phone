@@ -31,6 +31,7 @@ import {
   type PerceptionLogEntry,
 } from "@/lib/perception";
 import { clearCloudStatus } from "@/lib/perception/cloud-sync";
+import { hasUsageStatsAccess, openSystemSettings } from "@/lib/device-action/bridge";
 import {
   hasHealthPermission,
   hasLocationPermission,
@@ -131,6 +132,16 @@ export function PerceptionSettings({ onNotice }: { onNotice?: (msg: string) => v
       }
       // 步数要单独的运行时权限：在用户明确打开它的这一刻申请，而不是启动时一股脑要，
       // 那时用户不知道权限干什么用，拒绝率很高。
+      if (
+        row?.nativeSupported &&
+        !hasUsageStatsAccess() &&
+        (id === "usageStats" || (id === "foregroundApp" && row?.missingRequirement?.includes("使用情况访问")))
+      ) {
+        const opened = openSystemSettings("usage_stats");
+        onNotice?.(opened
+          ? "已打开系统「使用情况访问」设置，请允许 Float Phone 读取使用情况后返回。"
+          : "请到系统设置 → 特殊应用权限 → 使用情况访问，手动允许 Float Phone。");
+      }
       if (id === "steps" && row?.nativeSupported && !hasStepPermission()) {
         const immediate = requestStepPermission();
         onNotice?.(immediate ? "步数已可用" : "请在系统弹窗里允许「身体活动」权限，允许后步数才会生效");

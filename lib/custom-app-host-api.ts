@@ -31,6 +31,7 @@ import { setAlarm as shellSetAlarm, setBrightness as shellSetBrightness, setDnd 
   scheduleFocusPassCheckIn as shellScheduleFocusPassCheckIn, cancelFocusPassCheckIn as shellCancelFocusPassCheckIn,
   canDrawOverlay as shellCanDrawOverlay, requestOverlayPermission as shellRequestOverlayPermission } from "./device-action/bridge";
 import { loadCharacters } from "./character-storage";
+import { getTrustOverview } from "./trust-score";
 import {
   addChatContact,
   createOrGetSession,
@@ -229,6 +230,7 @@ const HOST_ACTION_PERMISSIONS: Record<string, CustomAppPermission[]> = {
   "device.appLock.start": ["device.assist"],
   "device.appLock.stop": ["device.assist"],
   "device.appLock.status": ["device.assist"],
+  "device.appLock.trust": ["device.assist"],
   "device.focusWidget.update": ["device.assist"],
   "device.focusOverlay.update": ["device.assist"],
   "device.focusOverlay.stop": ["device.assist"],
@@ -2585,6 +2587,13 @@ export function runCustomAppAppLockStatus(_app: InstalledCustomApp, record: Reco
   return shellAppLockStatus() as unknown as Record<string, unknown>;
 }
 
+export function runCustomAppAppLockTrust(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  const charId = cleanText(record.characterId, 160);
+  if (!charId) return { ok: false, reason: "缺少角色" };
+  const trust = getTrustOverview(charId);
+  return { ok: true, ...trust };
+}
+
 export function runCustomAppScheduledFocusConsume(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
   void record;
   const result = shellConsumeScheduledFocus();
@@ -2868,6 +2877,8 @@ export async function executeCustomAppHostAction(
       return runCustomAppAppLockStop(app, payload);
     case "device.appLock.status":
       return runCustomAppAppLockStatus(app, payload);
+    case "device.appLock.trust":
+      return runCustomAppAppLockTrust(app, payload);
     case "device.focusWidget.update":
       return runCustomAppFocusWidgetUpdate(app, payload);
     case "device.focusOverlay.update":

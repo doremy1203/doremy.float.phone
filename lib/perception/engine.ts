@@ -19,8 +19,10 @@
  */
 
 import { isWithinPushQuietHours } from "../push-client";
+import { foregroundApp as readNativeForegroundApp } from "../device-action/bridge";
 import { processBridgeItem } from "../reality-bridge/engine";
 import { loadBridgeRules } from "../reality-bridge/storage";
+import { readMusicListening } from "../music-stats";
 import type { BridgeItem } from "../reality-bridge/types";
 import { ensureShellOverlayListener, subscribeShellOverlayEvents } from "../shell-call-overlay";
 import {
@@ -254,9 +256,10 @@ async function sampleOnce(): Promise<void> {
   // 供三处读取：聊天时的按需注入、角色主动调用「查看TA的手机」、云端同步。
   // 存在这里而不是各消费方自己去原生取，是为了让它们读到同一份「此刻一致」的状态，
   // 也避免每个功能各写一遍降级逻辑。
+  const nativeForeground = isCapabilityEnabled(config, "foregroundApp") ? readNativeForegroundApp() : null;
   const dwellLabel = state.dwellPackage
     ? (readAppLabel(state.dwellPackage) || state.dwellPackage)
-    : "";
+    : (nativeForeground?.ok ? (nativeForeground.label || nativeForeground.package || "") : "");
   // 使用统计这一份数据有两个用途：
   //   ① 上面 checkAppUsageSignal 据它判定「应用用太久」信号；
   //   ② 随状态缓存留给「注入 / 主动查询 / 云端同步」，让角色自己去看今天用了多久。
@@ -276,6 +279,7 @@ async function sampleOnce(): Promise<void> {
     appUsage,
     location,
     sleep,
+    music: readMusicListening(),
   });
 
   // ── 云端同步（默认关）──

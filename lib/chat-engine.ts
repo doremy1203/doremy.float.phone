@@ -2758,6 +2758,23 @@ export async function generateChatCompletion(
     };
     try {
         const result = await generateChatCompletionCore(session, history, options, callbacks, bailoutRef);
+        // 所有回复路径（普通工具循环、原生工具调用、快捷续跑）都在这里汇合。
+        // 放到公共出口，避免某条路径提前 return 漏掉长期记忆事件计数与自动总结。
+        const memoryCharacterId = resolveSessionCharacterId(session);
+        const memoryCharacter = memoryCharacterId
+            ? loadCharacters().find(item => item.id === memoryCharacterId)
+            : undefined;
+        if (memoryCharacter) {
+            (async () => {
+                try {
+                    incrementEventCounter(memoryCharacter.id); // user message
+                    incrementEventCounter(memoryCharacter.id); // AI reply
+                    await maybeRunSummarization(memoryCharacter.id, memoryCharacter.name);
+                } catch (err) {
+                    console.warn("[ChatEngine] Memory counter/summarization failed:", err);
+                }
+            })();
+        }
         return result;
     } catch (err) {
         if (options?.signal?.aborted) bailoutRef.shortcutCancelled = true;
@@ -3150,17 +3167,6 @@ async function generateChatCompletionCore(
             }
         }
     }
-
-    // Memory: increment event counter + check if summarization needed (non-blocking)
-    (async () => {
-        try {
-            incrementEventCounter(character.id); // user message
-            incrementEventCounter(character.id); // AI reply
-            await maybeRunSummarization(character.id, character.name);
-        } catch (err) {
-            console.warn("[ChatEngine] Memory counter/summarization failed:", err);
-        }
-    })();
 
     return { parts };
 }

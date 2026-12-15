@@ -874,15 +874,31 @@ class DeviceActionBridge(private val context: Context) {
         return try {
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
             val now = System.currentTimeMillis()
-            val events = usm.queryEvents(now - 15_000L, now)
+            // 不能只查最近 15 秒：用户长时间停留在同一应用时，不会持续产生 RESUMED 事件。
+            val events = usm.queryEvents(now - 24L * 60 * 60 * 1000, now)
             var pkg = ""
             val ev = UsageEvents.Event()
             while (events.hasNextEvent()) {
                 events.getNextEvent(ev)
                 if (ev.eventType == UsageEvents.Event.ACTIVITY_RESUMED) pkg = ev.packageName ?: ""
             }
-            if (pkg.isBlank()) {
-                return JSONObject().put("ok", false).put("reason", "暂时读不到当前应用")
+            val ignored = mutableSetOf(context.packageName, "com.android.systemui")
+            runCatching {
+                val home = context.packageManager.resolveActivity(
+                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+                home?.activityInfo?.packageName?.let { ignored.add(it) }
+            }
+            runCatching {
+                val ime = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+                if (!ime.isNullOrBlank()) ignored.add(ime.substringBefore('/'))
+            }
+            runCatching {
+                val dial = context.packageManager.resolveActivity(Intent(Intent.ACTION_DIAL), 0)
+                dial?.activityInfo?.packageName?.let { ignored.add(it) }
+            }
+            runCatching { Telephony.Sms.getDefaultSmsPackage(context)?.let { ignored.add(it) } }
+            if (pkg.isBlank() || pkg in ignored) {
+                return JSONObject().put("ok", false).put("reason", "暂时读不到第三方前台应用")
             }
             val label = runCatching {
                 val pm = context.packageManager

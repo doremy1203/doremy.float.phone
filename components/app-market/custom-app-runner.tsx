@@ -116,6 +116,7 @@ import {
   runCustomAppAppLockStart,
   runCustomAppAppLockStop,
   runCustomAppAppLockStatus,
+  runCustomAppAppLockTrust,
   runCustomAppFocusOverlayUpdate,
   runCustomAppFocusOverlayStop,
   runCustomAppFocusOverlayEvents,
@@ -593,6 +594,7 @@ html, body { min-height: 100%; }
       appLockStart: function(payload){ return request('device.appLock.start', payload || {}); },
       appLockStop: function(){ return request('device.appLock.stop', {}); },
       appLockStatus: function(){ return request('device.appLock.status', {}); },
+      appLockTrust: function(payload){ return request('device.appLock.trust', payload || {}); },
       focusWidgetUpdate: function(json){ return request('device.focusWidget.update', { json: json || '{}' }); },
       focusOverlayUpdate: function(payload){ return request('device.focusOverlay.update', payload || {}); },
       focusOverlayStop: function(){ return request('device.focusOverlay.stop', {}); },
@@ -2036,6 +2038,10 @@ export function CustomAppRunner({
     if (action === "device.appLock.status") {
       requirePermission("device.assist");
       return runCustomAppAppLockStatus(app, record);
+    }
+    if (action === "device.appLock.trust") {
+      requirePermission("device.assist");
+      return runCustomAppAppLockTrust(app, record);
     }
     if (action === "device.focusOverlay.update") {
       requirePermission("device.assist");

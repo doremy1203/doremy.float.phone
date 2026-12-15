@@ -4994,3 +4994,62 @@
     font-size: calc(9px*var(--app-text-scale,1));
     color: color-mix(in srgb, var(--c-music-text) 55%, transparent);
 }
+
+/* ── Role works management ── */
+
+.music-work-item {
+    border-bottom: 1px solid color-mix(in srgb, var(--c-music-text) 10%, transparent);
+}
+
+.music-work-item .music-song {
+    border-bottom: 0;
+    padding-bottom: 8px;
+}
+
+.music-work-actions {
+    display: flex;
+    gap: 8px;
+    padding: 0 14px 12px 72px;
+}
+
+.music-work-btn {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid color-mix(in srgb, var(--c-music-text) 18%, transparent);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--c-music-text) 7%, transparent);
+    color: var(--c-music-text);
+    font-size: calc(10.8px*var(--app-text-scale,1));
+    font-weight: 600;
+    padding: 7px 4px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.music-work-btn:active {
+    background: color-mix(in srgb, var(--c-music-accent) 24%, transparent);
+}
+
+.music-work-btn:disabled {
+    opacity: .45;
+}
+
+.music-work-btn.danger {
+    color: #e87886;
+    border-color: color-mix(in srgb, #e87886 35%, transparent);
+}
+
+.music-work-btn.music-work-sync {
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    border-radius: 14px;
+    font-size: calc(10.5px*var(--app-text-scale,1));
+}
+
+.music-work-sync-status {
+    padding: 4px 18px 6px;
+    color: var(--c-music-muted, #998da0);
+    font-size: calc(10.5px*var(--app-text-scale,1));
+    line-height: 1.5;
+    word-break: break-word;
+}

@@ -20,7 +20,7 @@ const STEP_COUNT = 16;
 const PROJECT_KEY = "music-studio-project-v1";
 type StudioView = "play" | "arrange" | "perform";
 type SavedTrack = { instrument: StudioInstrument; events: StudioNoteEvent[]; muted?: boolean; solo?: boolean; volume?: number };
-type SavedProject = { instrument?: StudioInstrument; bpm?: number; events?: StudioNoteEvent[]; tracks?: SavedTrack[]; drumPattern?: boolean[][]; title?: string; lyrics?: string; creationPrompt?: string; taPiece?: unknown };
+type SavedProject = { instrument?: StudioInstrument; bpm?: number; events?: StudioNoteEvent[]; tracks?: SavedTrack[]; drumPattern?: boolean[][]; title?: string; lyrics?: string; creationPrompt?: string; taPiece?: unknown; view?: StudioView };
 /** TA 写的独奏。单独保存，不覆盖你自己录的东西。 */
 type TaPiece = { title: string; bpm: number; instrument: PerformanceInstrument; events: StudioNoteEvent[]; characterId: string; characterName: string };
 const EMPTY_DRUM_PATTERN = () => DRUM_STEPS.map(() => Array.from({ length: STEP_COUNT }, () => false));
@@ -128,6 +128,7 @@ export default function MusicStudio() {
         if (typeof saved.title === "string") setSongTitle(saved.title);
         if (typeof saved.lyrics === "string") setLyrics(saved.lyrics);
         if (typeof saved.creationPrompt === "string") setCreationPrompt(saved.creationPrompt);
+        if (saved.view === "play" || saved.view === "arrange" || saved.view === "perform") setView(saved.view);
         const restoredPiece = readTaPiece(saved.taPiece);
         setTaPiece(restoredPiece);
         // 留档功能上线前弹过的曲子也补记一份，不让它只留在工程里。
@@ -183,8 +184,8 @@ export default function MusicStudio() {
 
   useEffect(() => {
     if (!loaded) return;
-    kvSet(PROJECT_KEY, JSON.stringify({ instrument: selectedTrackId, bpm, tracks, drumPattern, title: songTitle, lyrics, creationPrompt, taPiece }));
-  }, [bpm, creationPrompt, drumPattern, loaded, lyrics, selectedTrackId, songTitle, taPiece, tracks]);
+    kvSet(PROJECT_KEY, JSON.stringify({ instrument: selectedTrackId, bpm, tracks, drumPattern, title: songTitle, lyrics, creationPrompt, taPiece, view }));
+  }, [bpm, creationPrompt, drumPattern, loaded, lyrics, selectedTrackId, songTitle, taPiece, tracks, view]);
 
   const preloadedRef = useRef(new Set<StudioInstrument>());
   const ensureAudio = useCallback(async () => {
@@ -729,7 +730,7 @@ export default function MusicStudio() {
   return (
     <section className="music-studio">
       <style>{`
-        .music-studio{height:100%;overflow:auto;padding:18px 16px 150px;color:var(--c-text,#292735);background:linear-gradient(160deg,rgba(255,255,255,.9),rgba(246,239,248,.94))}
+        .music-studio{flex:1;min-height:0;height:100%;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;touch-action:pan-y;padding:18px 16px 150px;color:var(--c-text,#292735);background:linear-gradient(160deg,rgba(255,255,255,.9),rgba(246,239,248,.94))}
         .ms-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px}
         .ms-kicker{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:#a18aa8}
         .ms-title{font-size:23px;font-weight:750;margin:4px 0}

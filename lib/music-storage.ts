@@ -9,10 +9,12 @@ export type MusicTrack = {
     album?: string;
     duration: number;        // seconds
     coverUrl?: string;       // data URL or blob URL
+    coverManual?: boolean;   // 用户手动换过封面：同步作品/曲目封面时不要覆盖
     lyrics?: string;         // LRC format or plain text
     liked: boolean;
     addedAt: string;         // ISO timestamp
     lastPlayedAt?: string;   // ISO timestamp
+    playCount?: number;      // completed listening sessions (not every tap)
 };
 
 // ── IndexedDB Setup ──
@@ -43,6 +45,10 @@ function runRequest<T>(req: IDBRequest<T>): Promise<T> {
     });
 }
 
+function notifyMusicLibraryUpdated(): void {
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("music-library-updated"));
+}
+
 // ── CRUD ──
 
 export async function loadAllTracks(): Promise<MusicTrack[]> {
@@ -64,6 +70,7 @@ export async function saveTrack(track: MusicTrack, audioBlob: Blob): Promise<voi
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
     });
+    notifyMusicLibraryUpdated();
 }
 
 export async function deleteTrack(trackId: string): Promise<void> {
@@ -76,6 +83,7 @@ export async function deleteTrack(trackId: string): Promise<void> {
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
     });
+    notifyMusicLibraryUpdated();
 }
 
 export async function getAudioBlob(trackId: string): Promise<Blob | null> {
@@ -98,10 +106,22 @@ export async function updateTrackMeta(trackId: string, updates: Partial<MusicTra
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
     });
+    notifyMusicLibraryUpdated();
 }
 
 export async function markTrackPlayed(trackId: string, playedAt = new Date().toISOString()): Promise<void> {
-    await updateTrackMeta(trackId, { lastPlayedAt: playedAt });
+    const db = await openDb();
+    if (!db) return;
+    const tx = db.transaction(META_STORE, "readwrite");
+    const store = tx.objectStore(META_STORE);
+    const existing: MusicTrack | undefined = await runRequest(store.get(trackId));
+    if (!existing) return;
+    store.put({ ...existing, lastPlayedAt: playedAt, playCount: Math.max(0, Number(existing.playCount) || 0) + 1 });
+    await new Promise<void>((res, rej) => {
+        tx.oncomplete = () => res();
+        tx.onerror = () => rej(tx.error);
+    });
+    notifyMusicLibraryUpdated();
 }
 
 export async function toggleLike(trackId: string): Promise<boolean> {
@@ -117,6 +137,7 @@ export async function toggleLike(trackId: string): Promise<boolean> {
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
     });
+    notifyMusicLibraryUpdated();
     return track.liked;
 }
 

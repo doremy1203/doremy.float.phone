@@ -511,6 +511,22 @@ export function DualPetFloat() {
     : pet.action === "hug" ? -33
     : 6;
   const contactOverlap = Math.max(0, -gap);
+  // 自动互动以用户小人为锚点：用户留在原位，角色移到 TA 身旁，不再把两人拉到屏幕中间/顶部。
+  const anchorUser = inContact && settings.interactionPosition === "auto";
+  const petMaxLeft = Math.max(0, viewportWidth - PET_SPRITE);
+  const clampPetLeft = (value: number) => Math.max(0, Math.min(petMaxLeft, value));
+  const idleUserActualLeft = clampPetLeft(viewportWidth - 106 + petOffsets.user);
+  const idleRoleActualLeft = clampPetLeft(10 + petOffsets.role);
+  let roleAnchorLeft = idleRoleActualLeft;
+  if (anchorUser) {
+    const besideLeft = clampPetLeft(idleUserActualLeft - PET_SPRITE - gap);
+    const besideRight = clampPetLeft(idleUserActualLeft + PET_SPRITE + gap);
+    const canLeft = idleUserActualLeft - PET_SPRITE - gap >= 0;
+    const canRight = idleUserActualLeft + PET_SPRITE + gap <= petMaxLeft;
+    const preferLeft = idleRoleActualLeft <= idleUserActualLeft;
+    const placeLeft = preferLeft ? (canLeft || !canRight) : !canRight;
+    roleAnchorLeft = placeLeft ? besideLeft : besideRight;
+  }
   useEffect(() => {
     type NativePetBridge = { setDualPetConfigJson?: (json: string) => void };
     const bridge = (window as Window & { AndroidShell?: NativePetBridge }).AndroidShell;
@@ -1088,8 +1104,8 @@ export function DualPetFloat() {
       } else {
         const idleLeft = who === "user" ? viewportWidth - 106 : 10;
         const contactLeft = who === "user"
-          ? viewportWidth / 2 + gap / 2
-          : viewportWidth / 2 - (PET_SPRITE + gap / 2);
+          ? (anchorUser ? viewportWidth - 106 + petOffsets.user : viewportWidth / 2 + gap / 2)
+          : (anchorUser ? roleAnchorLeft : viewportWidth / 2 - (PET_SPRITE + gap / 2));
         if (wasHolding && settings.followWhileHolding) {
           // Following: the pair keeps its shape and moves together, still holding hands.
           setPetOffsets(current => ({
@@ -1116,15 +1132,17 @@ export function DualPetFloat() {
     if (longPressTimer.current !== null) { window.clearTimeout(longPressTimer.current); longPressTimer.current = null; }
     dragStart.current = null; setDragging(null); setPull(0); longPressed.current = false; setNearPartner(false); nearNotified.current = false;
   };
-  const roleLeft = inContact ? `calc(50% - ${PET_SPRITE + gap / 2}px)` : "10px";
-  const userLeft = inContact ? `calc(50% + ${gap / 2}px)` : "calc(100% - 106px)";
+  const roleLeft = inContact
+    ? (anchorUser ? `${roleAnchorLeft}px` : `calc(50% - ${PET_SPRITE + gap / 2}px)`)
+    : "10px";
+  const userLeft = inContact && !anchorUser ? `calc(50% + ${gap / 2}px)` : "calc(100% - 106px)";
   const customAction = ["approach", "interaction", "argument"].includes(pet.phase) ? pet.action : null;
   const customActionCg = customAction === "kiss" || customAction === "hug" || customAction === "bonk" ? customCgs[customAction] || "" : "";
   const kissStage = kissing && !customActionCg;
   const hugStage = hugging && !customActionCg;
   const separated = separatedAt > 0;
   const showHeartLink = !customActionCg && !kissStage && !hugStage && (separated || pet.phase === "holding" || pet.phase === "resisting");
-  const interactionTop = settings.interactionPosition === "top" || (settings.interactionPosition === "auto" && viewportWidth < 700);
+  const interactionTop = settings.interactionPosition === "top";
   // Hand positions in root coordinates, from the same layout the pets use.
   const jelly = jellyInput.current;
   const handY = ROOT_HEIGHT - PET_SPRITE + fit.handY * PET_SPRITE;
@@ -1136,13 +1154,20 @@ export function DualPetFloat() {
   const followShift = (who: "user" | "role") => (
     settings.followWhileHolding && pet.phase === "holding" && dragging !== null && dragging !== who ? pull : 0
   );
-  jelly.ax = (inContact ? viewportWidth / 2 - PET_SPRITE - gap / 2 : 10) + petOffsets.role + (dragging === "role" ? pull : 0) + followShift("role") + (handPose ? fit.roleShift : 0) + fit.roleHandX * PET_SPRITE;
+  const roleBaseX = anchorUser
+    ? roleAnchorLeft
+    : (inContact ? viewportWidth / 2 - PET_SPRITE - gap / 2 : 10) + petOffsets.role;
+  const userBaseX = inContact && !anchorUser
+    ? viewportWidth / 2 + gap / 2
+    : viewportWidth - 106 + petOffsets.user;
+  jelly.ax = roleBaseX + (dragging === "role" ? pull : 0) + followShift("role") + (handPose ? fit.roleShift : 0) + fit.roleHandX * PET_SPRITE;
   jelly.ay = handY;
-  jelly.bx = (inContact ? viewportWidth / 2 + gap / 2 : viewportWidth - 106) + petOffsets.user + (dragging === "user" ? pull : 0) + followShift("user") + (handPose ? fit.userShift : 0) + fit.userHandX * PET_SPRITE;
+  jelly.bx = userBaseX + (dragging === "user" ? pull : 0) + followShift("user") + (handPose ? fit.userShift : 0) + fit.userHandX * PET_SPRITE;
   jelly.by = handY;
   // The bubble belongs to the root, not to the 96px-wide pet button: it sizes to
   // its own text, follows the role, and is kept inside the screen.
-  const roleCenterX = (inContact ? viewportWidth / 2 - PET_SPRITE - gap / 2 : 10) + petOffsets.role + (dragging === "role" ? pull : 0) + followShift("role") + PET_SPRITE / 2;
+  const roleCenterX = roleBaseX + (dragging === "role" ? pull : 0) + followShift("role") + PET_SPRITE / 2;
+  const stageAnchorStyle = anchorUser ? { left: `${idleUserActualLeft + PET_SPRITE / 2}px` } : undefined;
   const bubbleLeft = Math.max(4, Math.min(viewportWidth - bubbleWidth - 4, roleCenterX - bubbleWidth / 2));
   const tapPet = (who: "user" | "role", event: React.MouseEvent<HTMLButtonElement>) => {
     if (movedDuringDrag.current) { movedDuringDrag.current = false; return; }
@@ -1190,14 +1215,14 @@ export function DualPetFloat() {
     <div className={`dual-pet-root ${inContact && interactionTop ? "interaction-top" : "interaction-bottom"} ${separated ? "separated" : ""}`} style={{ opacity: settings.opacity, transform: `scale(${settings.scale})` } as React.CSSProperties}>
       <PetJellyLink input={jellyInput} />
       {apologyOpen && <div className="dual-pet-apology"><span>TA 想和你和好</span><button onClick={acceptMakeup}>接受和好</button><button onClick={declineMakeup}>再等等</button></div>}
-      {customActionCg ? <div className="dual-pet-custom-cg" aria-hidden="true"><img src={customActionCg} alt=""/></div> : null}
-      {kissStage ? <div className="dual-pet-kiss-stage">
+      {customActionCg ? <div className="dual-pet-custom-cg" style={stageAnchorStyle} aria-hidden="true"><img src={customActionCg} alt=""/></div> : null}
+      {kissStage ? <div className="dual-pet-kiss-stage" style={stageAnchorStyle}>
         <img className="dual-pet-kiss-layer" src={kissSprites.role} alt="" style={{ translate: `${kissOffsets.role.x}px ${kissOffsets.role.y}px` }}/>
         <img className="dual-pet-kiss-layer" src={kissSprites.user} alt="" style={{ translate: `${kissOffsets.user.x}px ${kissOffsets.user.y}px` }}/>
         <button className="dual-pet-kiss-hit left" aria-label="拖动角色小人" onPointerDown={event => onKissDown("role", event)} onPointerMove={onKissMove} onPointerUp={onKissUp} onPointerCancel={onKissUp}/>
         <button className="dual-pet-kiss-hit right" aria-label="拖动用户小人" onPointerDown={event => onKissDown("user", event)} onPointerMove={onKissMove} onPointerUp={onKissUp} onPointerCancel={onKissUp}/>
       </div> : null}
-      {hugStage ? <div className="dual-pet-hug-stage">
+      {hugStage ? <div className="dual-pet-hug-stage" style={stageAnchorStyle}>
         {hugLayers.map((layer, index) => <img key={`${layer.side}-${index}`} className="dual-pet-hug-layer" src={layer.image} alt="" draggable={false} style={{ translate: `${hugOffsets[layer.side].x}px ${hugOffsets[layer.side].y}px` }}/>)}
         <button className="dual-pet-hug-hit left" aria-label="拖动角色小人" onPointerDown={event => onHugDown("role", event)} onPointerMove={onHugMove} onPointerUp={onHugUp} onPointerCancel={onHugUp}/>
         <button className="dual-pet-hug-hit right" aria-label="拖动用户小人" onPointerDown={event => onHugDown("user", event)} onPointerMove={onHugMove} onPointerUp={onHugUp} onPointerCancel={onHugUp}/>
@@ -1212,7 +1237,7 @@ export function DualPetFloat() {
           <img className="dual-pet-hammer" src={avatarData.userHammer || "/dual-pet/props/hammer.png"} alt="" draggable={false} style={{ left: `${fit.userHandLeft}px`, top: "77px" }}/>
         </div>
       </button>}
-      {!customActionCg && !kissStage && !hugStage && <button {...sharedProps("role")} className={`dual-pet-person role ${roleShown} ${pet.phase} ${pet.action ?? ""} ${nearPartner && pet.phase === "idle" ? "near" : ""}`} style={{ left: roleLeft, right: "auto", translate: `${petOffsets.role + (dragging === "role" ? pull : 0)}px 0` }} onClick={event => tapPet("role", event)} aria-label="角色小人">
+      {!customActionCg && !kissStage && !hugStage && <button {...sharedProps("role")} className={`dual-pet-person role ${roleShown} ${pet.phase} ${pet.action ?? ""} ${nearPartner && pet.phase === "idle" ? "near" : ""}`} style={{ left: roleLeft, right: "auto", translate: `${(anchorUser ? 0 : petOffsets.role) + (dragging === "role" ? pull : 0)}px 0` }} onClick={event => tapPet("role", event)} aria-label="角色小人">
         <div className="dual-pet-layers" style={{ translate: `${handPose ? fit.roleShift : 0}px 0` }}>
           {(avatarData.roleHairBack || hairBackSrc("a", settings.roleParts.hair)) ? <img className="dual-pet-layer dual-pet-hair-back-part" src={avatarData.roleHairBack || hairBackSrc("a", settings.roleParts.hair)!} alt="" draggable={false}/> : null}
             <img className="dual-pet-layer dual-pet-clothing-part" src={avatarData.roleClothing || partSrc("a", "clothing", settings.roleParts.clothing)!} alt="" draggable={false}/>

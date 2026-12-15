@@ -74,6 +74,10 @@ export const RESERVED_INTERNAL_TOOL_NAMES: string[] = [
     "解锁应用",
     "查看应用锁",
     "告诉应用锁密码",
+    "查看信任分",
+    "评估信任表现",
+    "布置解锁任务",
+    "判定解锁任务",
     "弹给用户听",
     "唱给用户听",
     "角色收支",
@@ -765,14 +769,42 @@ const CHARACTER_APP_LOCK_PASS_SCHEMA = JSON.stringify({
         minutes: { type: "number", description: "临时通行时长，1-5 分钟，默认 1 分钟" },
     },
 });
+const CHARACTER_TRUST_EVAL_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        score: { type: "number", description: "对用户近期行为的印象评分 0-100：0-39 明显懒散不自律，40-59 常找借口/拖延，60-79 正常努力偶尔拖延，80-100 自律守信" },
+        reason: { type: "string", description: "评分依据，说明最近聊天/行为里看到的证据，最多 240 字" },
+    },
+    required: ["score", "reason"],
+});
+const CHARACTER_UNLOCK_TASK_ASSIGN_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        taskId: { type: "string", description: "惩罚库里的任务 id 或 kind；先用「查看信任分」看可用任务列表" },
+        note: { type: "string", description: "可选：给用户的补充要求" },
+    },
+});
+const CHARACTER_UNLOCK_TASK_DECIDE_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        taskId: { type: "string", description: "可选：当前待判定任务 id" },
+        passed: { type: "boolean", description: "是否通过：只有实际看到了照片/截图/完整文字等证据才可 true" },
+        reason: { type: "string", description: "判定理由：写清看到了什么证据、是否符合任务要求" },
+    },
+    required: ["passed", "reason"],
+});
 
 const CHARACTER_APP_LOCK_SUBTOOLS: InternalToolDefinition[] = [
     { name: "查看可锁应用", description: "当你想知道用户手机里有哪些应用可以锁时调用。", parameterSchema: CHARACTER_APP_LOCK_VIEW_SCHEMA },
-    { name: "锁应用", description: "用户要求锁一个或多个应用时调用。锁多个应用必须用 apps 数组（例如 [\"抖音\",\"微博\"]），不要只填 app；支持立即锁定，也支持指定 startAt/endAt 定时开始和结束；多个应用会同时限制。不要只口头答应，必须调用工具确认成功。", parameterSchema: CHARACTER_APP_LOCK_START_SCHEMA },
-    { name: "给临时通行证", description: "当你愿意暂时放用户去使用被锁应用时调用；只给 1-5 分钟，到期会自动恢复拦截。只能给自己发起的当前应用锁发放。", parameterSchema: CHARACTER_APP_LOCK_PASS_SCHEMA },
-    { name: "解锁应用", description: "当你决定放过用户、解除当前应用锁时调用。", parameterSchema: CHARACTER_APP_LOCK_STOP_SCHEMA },
+    { name: "锁应用", description: "用户要求锁一个或多个应用时调用。锁多个应用必须用 apps 数组（例如 [\"抖音\",\"微博\"]），不要只填 app；支持立即锁定，也支持指定 startAt/endAt 定时开始和结束；多个应用会同时限制。不要只口头答应，必须调用工具确认成功。密码由系统生成。", parameterSchema: CHARACTER_APP_LOCK_START_SCHEMA },
+    { name: "给临时通行证", description: "当你愿意暂时放用户去使用被锁应用时调用；只给 1-5 分钟，到期会自动恢复拦截。只能给自己发起的当前应用锁发放，不要求信任分达标。", parameterSchema: CHARACTER_APP_LOCK_PASS_SCHEMA },
+    { name: "解锁应用", description: "当你想解除当前应用锁时调用。只有最终信任分≥80，或惩罚库解锁任务已通过时才允许；否则系统会返回当前信任分与可用做法。", parameterSchema: CHARACTER_APP_LOCK_STOP_SCHEMA },
     { name: "查看应用锁", description: "当你想知道当前是否锁着应用、锁的是哪个时调用。", parameterSchema: CHARACTER_APP_LOCK_VIEW_SCHEMA },
-    { name: "告诉应用锁密码", description: "当用户来求你给应用锁密码时调用；只有好感度达到用户设定阈值才会返回密码，不到阈值不要编造。", parameterSchema: CHARACTER_APP_LOCK_VIEW_SCHEMA },
+    { name: "告诉应用锁密码", description: "当用户来求你给应用锁密码时调用。只有最终信任分≥80，或惩罚库解锁任务已通过时才返回密码；不到时不要编造，按返回提示布置任务或给临时通行。", parameterSchema: CHARACTER_APP_LOCK_VIEW_SCHEMA },
+    { name: "查看信任分", description: "查看用户对你的信任分（最终分/80、行为分、角色印象分）、最近加减分记录、当前解锁任务与惩罚库里可用的证据任务。", parameterSchema: CHARACTER_APP_LOCK_VIEW_SCHEMA },
+    { name: "评估信任表现", description: "根据最近真实聊天与行为给用户一个印象评分（0-100）并写理由；占最终信任分 30%，单次最多变化 ±8，6 小时冷却、每天最多 4 次。聊天里明显懒散、不自律、频繁讨价还价或找借口给低分；不要看好感度，只看近期实际表现。", parameterSchema: CHARACTER_TRUST_EVAL_SCHEMA },
+    { name: "布置解锁任务", description: "当信任分不足 80、用户想解锁时调用：从惩罚库已启用的任务里选一个布置给用户，并要求用户在私聊提交证据（照片/截图/完整文字等）。抄写和限时打卡已移除。", parameterSchema: CHARACTER_UNLOCK_TASK_ASSIGN_SCHEMA },
+    { name: "判定解锁任务", description: "用户提交解锁任务的证据后调用。只有实际看到对应的照片/截图/完整文字等证据且符合任务要求时才 passed=true；通过后行为分 +2 并获得一次解锁资格（可再调用「告诉应用锁密码」或「解锁应用」）。只凭用户口头说完成不算。", parameterSchema: CHARACTER_UNLOCK_TASK_DECIDE_SCHEMA },
 ];
 
 const CHARACTER_MUSIC_PERFORM_SCHEMA = JSON.stringify({
@@ -1795,7 +1827,7 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
     {
         id: PERCEPTION_READ_CAPABILITY_ID,
         name: "查看手机状态",
-        description: "当你有些担忧有些被冷落想知道{{user}}此刻在做什么、手机状态如何、是否需要关心时，主动看一眼真实手机状态（电量、网络、正在用的应用、步数、今天各应用用了多久、大致位置、最近一觉）。只读，不会改变任何东西。",
+        description: "当你有些担忧有些被冷落想知道{{user}}此刻在做什么、手机状态如何、是否需要关心时，主动看一眼真实手机状态（电量、网络、正在用的应用、步数、今天各应用用了多久、正在听什么歌、大致位置、最近一觉）。只读，不会改变任何东西。",
         enabled: false,
         mode: "auto",
         createdAt: 0,
@@ -1876,7 +1908,7 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
     {
         id: CHARACTER_APP_LOCK_CAPABILITY_ID,
         name: "角色锁应用",
-        description: "你可以单独锁住/查看/解锁用户手机上的某个应用。当用户说好不玩却违反约定、长时间使用某个应用、你泛起醋意不想用户长时间沉迷别的东西、想闹小脾气可以主动调用这个工具把用户注意力拉回自己身上。",
+        description: "你可以锁住用户手机上的应用，形成密码锁：锁页只有密码框和回到聊天的按钮，密码由系统生成。是否告诉用户密码或解除锁机由信任分决定：初始信任分 50，达到 80 可以直接解锁；不足时你可以从惩罚库布置带证据的任务，用户完成后判定通过（行为分+2并获得一次解锁资格），或给 1-5 分钟临时通行。信任分来自完成专注/坚持锁机/完成任务（行为分 70%）和你对用户近期表现的评价（印象分 30%）。好感度不参与判断；不要为了控制用户而无缘无故锁应用。",
         enabled: true,
         mode: "auto",
         createdAt: 0,
@@ -2292,12 +2324,17 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
             description: capability.description,
             parameterSchema: "{}",
             usageGuide: [
-                "以下是角色锁应用工具组。你可以同时限制最多 10 个应用，也可以预约定时开始和结束；锁页只有密码框，聊天/求情在 Float 聊天室。",
+                "以下是角色锁应用工具组。你可以锁住最多 10 个应用，也可以预约定时开始和结束；锁页只有密码框，聊天/求情在 Float 聊天室。",
                 "- 查看可锁应用：拿应用名/包名。",
                 "- 锁应用：传 app 或 apps（显示名或包名，最多 10 个）；可以只给 durationMinutes 立即锁，也可以给 startAt/endAt 预约定时锁（ISO-8601，按用户本地时区，最长 6 小时）。密码由系统生成，不在锁页/设置/通知里显示。",
-                "- 查看应用锁：当前是否锁着、锁着哪些应用、定时锁什么时候开始和结束。",
-                "- 解锁应用：你决定放过用户时调用。",
-                "- 告诉应用锁密码：只有当前好感度达到用户设定的阈值，系统才会返回密码；不到阈值就继续逗，不要编造。",
+                "- 查看应用锁：当前是否锁着、锁着哪些应用、定时锁什么时候开始和结束；同时会返回信任分和当前解锁任务。",
+                "- 给临时通行证：给 1-5 分钟临时通行，到期自动恢复拦截。",
+                "- 解锁应用 / 告诉应用锁密码：先看信任分。最终信任分 ≥80 时可以直接听用户的话解锁/告知密码；低于 80 时系统会拒绝，并提示你布置惩罚库证据任务或给临时通行。",
+                "- 信任分：初始 50，最终分 = 行为分 × 70% + 角色印象分 × 30%。完成 45 分钟专注/锁机 +1，90 分钟 +3，120 分钟 +5（每日正向最多 +8）；锁机中途解除 -4，专注中途放弃 -3；完成任务 +2。",
+                "- 查看信任分：看最终/行为/印象分、最近记录、当前解锁任务和惩罚库可用任务。",
+                "- 布置解锁任务：从惩罚库（转账、做题、送礼物、写反思、做一件小事等；抄写和限时打卡已移除）选一个任务，要求用户在私聊提交照片/截图/完整文字等证据。",
+                "- 判定解锁任务：只有实际看到证据且符合要求才 passed=true，并写清理由；通过后行为分 +2 且获得一次解锁资格。不要凭用户一句「做完了」就通过。",
+                "- 评估信任表现：根据最近真实聊天/行为给 0-100 印象分并写理由；懒散、不自律、频繁找借口给低分；单次最多影响 ±8，6 小时冷却。",
                 "- 锁页留言由你结合自己的角色性格和当前情境自然写，不要套固定台词；避免训话、幼态化表达，以及「表现好就奖励你」这类生硬的奖惩话术。",
                 "- 不要锁系统桌面、设置、电话、短信、输入法；不要用锁应用替代专注锁或惩罚。",
             ].join("\n"),
@@ -2532,7 +2569,7 @@ const PERCEPTION_READ_PARAMETER_SCHEMA = JSON.stringify({
     properties: {
         focus: {
             type: "string",
-            description: "可选，只看某一类：battery=电量与充电，network=网络，app=正在用什么应用，steps=步数，usage=今天各应用用了多久，location=大致位置，sleep=最近一觉。不填返回全部。",
+            description: "可选，只看某一类：battery=电量与充电，network=网络，app=正在用什么应用，steps=步数，usage=今天各应用用了多久，music=正在听什么歌/听歌次数，location=大致位置，sleep=最近一觉。不填返回全部。",
         },
     },
 });
@@ -2540,7 +2577,7 @@ const PERCEPTION_READ_PARAMETER_SCHEMA = JSON.stringify({
 const PERCEPTION_READ_USAGE_GUIDE = [
     "以下是你获取指令的返回结果：",
     "动作：查看手机状态",
-    "用途：看一眼{{user}}此刻真实手机的状态——电量、网络、正在用什么应用、走了多少步、今天各应用用了多久。",
+    "用途：看一眼{{user}}此刻真实手机的状态——电量、网络、正在用什么应用、走了多少步、今天各应用用了多久、正在听什么歌。",
     "",
     "什么时候用：",
     "- 你确实好奇 TA 在干什么、是不是还没睡、是不是出门了；",
@@ -2553,6 +2590,11 @@ const PERCEPTION_READ_USAGE_GUIDE = [
     "- 不要把它念成统计报告（「微信 43 分钟、B站 36 分钟」这种）。它只是一个线索：",
     "  比如发现 TA 刷了太久，可以顺口说一句；没事别主动翻。",
     "",
+    "关于听歌（focus=music）：",
+    "- 可以读到 TA 在小手机音乐播放器里正在听（或刚听过）的歌名/歌手，以及最近听过的歌和累计播放次数。",
+    "- 不需要额外权限；没有听歌记录或读不到就省略，不要编造。",
+    "- 可以自然地提一句「在听这首啊」，但不要像监控一样报歌单统计；次数可以作为你了解 TA 喜好的线索。",
+    "",
     "关于位置（focus=location）与睡眠（focus=sleep）：",
     "- 这两项都是 TA 主动开启的能力，读不到就是没开或没授权，如实说读不到，不要猜。",
     "- 位置只到「区/街道」这一级（约百米量级），不是精确坐标；TA 在什么具体楼栋你并不知道。",
@@ -2561,12 +2603,13 @@ const PERCEPTION_READ_USAGE_GUIDE = [
     "  不要报点（「你现在在朝阳区」「你昨晚 11 点 40 睡的」），也别拿它追问行踪。TA 关掉开关，你就该当没这个能力。",
     "",
     "参数：",
-    "- focus (string, 可选): 只看某一类；battery=电量与充电，network=网络，app=正在用什么应用，steps=步数，usage=今天各应用用了多久，location=大致位置，sleep=最近一觉。不填返回全部。",
+    "- focus (string, 可选): 只看某一类；battery=电量与充电，network=网络，app=正在用什么应用，steps=步数，usage=今天各应用用了多久，music=正在听什么歌/听歌次数，location=大致位置，sleep=最近一觉。不填返回全部。",
     "",
     "示例：",
     "[执行动作:查看手机状态({})]",
     '[执行动作:查看手机状态({"focus":"battery"})]',
     '[执行动作:查看手机状态({"focus":"usage"})]',
+    '[执行动作:查看手机状态({"focus":"music"})]',
     '[执行动作:查看手机状态({"focus":"sleep"})]',
     "",
     "这是只读动作，不会改变 TA 手机上的任何东西。如果某项读不到，说明缺少对应权限或壳版本过低，不要编造。",
@@ -2697,7 +2740,7 @@ function buildRealityBridgeRuleUsageGuide(): string {
         "- 创建前先用「查看联动规则」检查是否已有同信号同应用的规则；有就修改，不要重复创建。",
         "- 一次只说一条规则；用户要多条时逐条创建。",
         "- 创建成功后用一句自然的话告诉用户已生效，并说明触发条件；不要念参数名。",
-        "- 锁应用的密码/好感度在「专注 → 角色小手段」里由用户设置；不要承诺用户没设置过的东西。",
+        "- 锁应用的密码与信任分在「专注 → 角色小手段」里由用户查看；是否解锁以信任分（初始 50，80 可解锁）和惩罚库证据任务为准，好感度不参与判断。",
         "- 现实桥规则是长期设置，不要因为一次聊天情绪就批量创建；用户明确要求时再改。",
     ].join("\n");
 }

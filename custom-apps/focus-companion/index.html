@@ -855,10 +855,8 @@ function defaults() {
       { id: 'p_pay', kind: 'pay', title: '给陪伴角色转账 10000 元', detail: '打开钱包把钱转给陪伴你的角色', amount: 10000, enabled: true },
       { id: 'p_quiz', kind: 'quiz', title: '完成指定数量练习题', detail: '答题正确率达标后才能解锁', count: 20, ratio: 80, enabled: true },
       { id: 'p_gift', kind: 'gift', title: '给角色购买指定礼物', detail: '买一件礼物送给角色', gift: '一束向日葵', price: 199, enabled: true },
-      { id: 'p_txt', kind: 'txt', title: '抄写一句规矩 3 遍', detail: '抄完粘贴提交，标点与空格不计入字数', text: '想清楚再开始，比开始了再想更快。', count: 3, enabled: true },
       { id: 'p_essay', kind: 'essay', title: '写一段反思', detail: '写清楚这次为什么分心、下次怎么避免', minWords: 200, enabled: true },
-      { id: 'p_act', kind: 'act', title: '做完一件小事', detail: '做完回来点「我做到了」', actName: '喝一杯温水，再做 20 个深蹲', enabled: true },
-      { id: 'p_checkin', kind: 'checkin', title: '限时打卡', detail: '按间隔回来点一次「我在」，证明你不是又跑了', checkinMin: 20, checkinGap: 5, checkinCount: 4, enabled: true }
+      { id: 'p_act', kind: 'act', title: '做完一件小事', detail: '做完回来点「我做到了」', actName: '喝一杯温水，再做 20 个深蹲', enabled: true }
     ],
     punishTexts: ['这就是你说的"再学十分钟"吗？', '我数到三，惩罚开始。', '你自己选的规矩，别怪我不客气。'],
     whitelist: [{ name: '词典', note: '查词' }],
@@ -908,7 +906,7 @@ function defaults() {
     noteLimit: 3, noteRestMin: 5, noteRewardKinds: ['rest', 'wall', 'voice'], noteLullaby: true,
     noteLinkFocus: true, noteLinkSleep: true,
     lastMorningFired: '', periodReports: [], reportKeep: 20,
-    appLock: null, appLockAffection: 0
+    appLock: null
   };
 }
 function cfg(k) { return (S.settings || {})[k]; }
@@ -937,6 +935,10 @@ async function loadSettings() {
   ['punishLib', 'whitelist', 'punishTexts', 'charIds', 'rewardKinds', 'sleepStreakMiles', 'goals', 'periodReports', 'wishes'].forEach(k => {
     if (!Array.isArray(S.settings[k])) S.settings[k] = defaults()[k];
   });
+  // 抄写和限时打卡已经移除，老存档里的这两类一并清掉。
+  if (Array.isArray(S.settings.punishLib)) {
+    S.settings.punishLib = S.settings.punishLib.filter(p => p && p.kind !== 'txt' && p.kind !== 'checkin');
+  }
   if (!Array.isArray(S.settings.wishes)) S.settings.wishes = [];
   if (!Array.isArray(S.settings.mistakeFolders)) S.settings.mistakeFolders = [];
   if (!Array.isArray(S.settings.coinLog)) S.settings.coinLog = [];
@@ -5124,30 +5126,16 @@ function initDraft() {
 }
 /* ---------- 角色小手段：单应用密码锁 ---------- */
 function appLockRule() { return S.settings && S.settings.appLock ? S.settings.appLock : null; }
-function appLockScore() { return clamp(Number(cfg('appLockAffection') || 0), 0, 100); }
-async function appLockChatAffinity(cid) {
-  try {
-    const h = await sdk(() => API.chat.readHistory({ characterId: cid, limit: 40 }), null);
-    const list = Array.isArray(h) ? h : ((h && h.messages) || []);
-    for (let i = list.length - 1; i >= 0; i--) {
-      const row = list[i] || {};
-      /* 宿主会把解析后的状态值一起返回；好感度标签本身已从正文剥离，
-         只看 content 会永远是 0。先读 stateValues，再兼容旧版 content/raw。 */
-      const sv = Array.isArray(row.stateValues) ? row.stateValues : [];
-      for (const item of sv) {
-        if (!item || String(item.name || '').indexOf('好感度') < 0) continue;
-        const n = Number(item.value);
-        if (Number.isFinite(n)) return clamp(n, 0, 100);
-      }
-      const text = String(row.content || row.text || row.rawResponseText || '');
-      const m = text.match(/\[好感度[:：]\s*(\d{1,3})\]/);
-      if (m) return clamp(Number(m[1]) || 0, 0, 100);
-    }
-  } catch (e) { }
-  return 0;
-}
 function appLockTarget() { return S.draft.appLockApp || (appLockRule() ? { label: appLockRule().label, pkg: appLockRule().target } : null); }
-async function startPlayfulAppLock(appArg, charArg, thresholdArg) {
+async function refreshAppLockTrust() {
+  try {
+    if (!API || !API.device || typeof API.device.appLockTrust !== 'function') return;
+    const cid = (appLockRule() && appLockRule().charId) || anyCharId();
+    const r = await sdk(() => API.device.appLockTrust({ characterId: cid }), null);
+    if (r && r.ok) S.trust = r;
+  } catch (e) { }
+}
+async function startPlayfulAppLock(appArg, charArg) {
   const app = appArg || appLockTarget();
   const rule = appLockRule();
   const cid = charArg || ((rule && rule.charId) || anyCharId());
@@ -5155,7 +5143,6 @@ async function startPlayfulAppLock(appArg, charArg, thresholdArg) {
   if (!cid) { toast('还没有角色'); return; }
   if (!API || !API.device || typeof API.device.appLockStart !== 'function') { toast('当前壳版本不支持角色小手段'); return; }
   const c = charById(cid);
-  const threshold = clamp(Number(thresholdArg || cfg('appLockThreshold') || 60), 0, 100);
   const r = await sdk(() => API.device.appLockStart({
     target: app.pkg, label: app.label, charId: cid,
     charName: c ? c.name : 'TA', avatar: (c && c.avatar) || '',
@@ -5171,9 +5158,9 @@ async function startPlayfulAppLock(appArg, charArg, thresholdArg) {
     }
   }), null);
   if (!r || r.ok !== true) { toast('小手段没启动：' + ((r && r.reason) || '壳不支持')); return; }
-  S.settings.appLock = { target: app.pkg, label: app.label, charId: cid, threshold, active: true, startedAt: Date.now() };
-  S.settings.appLockAffection = 0;
+  S.settings.appLock = { target: app.pkg, label: app.label, charId: cid, active: true, startedAt: Date.now() };
   await saveSettings(true);
+  await refreshAppLockTrust();
   toast('🎭 已锁住「' + app.label + '」：只有 TA 知道密码');
   render();
 }
@@ -5181,6 +5168,7 @@ async function stopPlayfulAppLock() {
   try { if (API && API.device && API.device.appLockStop) await sdk(() => API.device.appLockStop(), null); } catch (e) { }
   if (S.settings.appLock) S.settings.appLock.active = false;
   await saveSettings(true);
+  await refreshAppLockTrust();
   toast('已解除小手段');
   render();
 }
@@ -5189,22 +5177,30 @@ VIEWS.applock = function () {
   const target = appLockTarget();
   const cid = (rule && rule.charId) || anyCharId();
   const c = charById(cid);
-  const threshold = clamp(Number(cfg('appLockThreshold') || (rule && rule.threshold) || 60), 0, 100);
-  const score = appLockScore();
+  const trust = S.trust || {};
+  const finalScore = Number(trust.finalScore != null ? trust.finalScore : 50);
+  const behaviorScore = Number(trust.behaviorScore != null ? trust.behaviorScore : 50);
+  const aiScore = Number(trust.aiScore != null ? trust.aiScore : 50);
+  const threshold = Number(trust.threshold || 80);
+  const pendingTask = trust.pendingTask;
   return `<div class="card" style="background:linear-gradient(160deg,rgba(255,180,200,.12),rgba(255,255,255,.03));border-color:rgba(255,180,200,.3)">
     <div class="row between"><div class="grow"><h3>🎭 角色小手段</h3>
-      <div class="tiny mt6">让 TA 单独锁住一个应用。锁页只有密码框，不在锁页聊天；聊天、求情、好感度都在 Float 聊天室里。</div></div>
+      <div class="tiny mt6">让 TA 单独锁住一个应用。锁页只有密码框，聊天、求情都在 Float 聊天室里；用信任分决定 TA 是否愿意直接告诉你密码。</div></div>
       <div style="font-size:30px">🔐</div></div>
     ${rule && rule.active ? `<div class="tiny mt10" style="color:var(--gold)">正在锁住：${esc(rule.label || rule.target)} · 密码只有 ${esc(c ? c.name : 'TA')} 知道</div>` : ''}
+  </div>
+  <div class="card"><h3>信任值</h3>
+    <div class="row between"><div><div style="font-size:22px;font-weight:700">${finalScore} <span class="tiny">/ ${threshold}</span></div>
+      <div class="tiny mt6">行为分 ${behaviorScore} × 70% + 角色印象分 ${aiScore} × 30%</div></div>
+      <div class="pill ${finalScore >= threshold ? 'ok' : ''}">${finalScore >= threshold ? '可以解锁' : '差 ' + Math.max(0, threshold - finalScore) + ' 分'}</div></div>
+    <div class="tiny mt8">${finalScore >= threshold ? '信任达标：TA 可以直接告诉你密码或解除锁机。' : '信任不足：TA 不能直接给密码/解锁；可以完成惩罚库里的证据任务，或让 TA 给 1-5 分钟临时通行。'}</div>
+    ${pendingTask ? '<div class="tiny mt8" style="color:var(--gold)">当前解锁任务：' + esc(pendingTask.title) + '（' + esc(pendingTask.status === 'passed' ? '已通过' : pendingTask.status === 'failed' ? '未通过' : '等待证据') + '）</div>' : ''}
   </div>
   <div class="card"><h3>锁哪个应用</h3>
     <div class="row mt8" style="gap:8px">
       <button class="btn ghost grow" data-act="appLockPick">${target ? '换一个应用' : '选择应用'}</button>
       <div class="grow" style="min-width:0"><div class="tiny">${target ? esc(target.label) + ' · ' + esc(target.pkg) : '还没选应用'}</div></div>
     </div>
-    <label class="fl">告诉 TA 密码所需好感度（0-100）</label>
-    <input class="input" type="number" inputmode="numeric" data-in="setting.appLockThreshold" data-num="1" value="${threshold}">
-    <div class="tiny mt8">当前好感度：<b>${score}</b> / ${threshold}。你在 Float 聊天室和 TA 说话会慢慢涨；到阈值后，TA 可以选择告诉你密码，也可能继续逗你。</div>
     <label class="fl">锁页标题（留空用默认）</label>
     <input class="input" data-in="setting.appLockTitle" value="${esc(cfg('appLockTitle') || '')}" placeholder="例如：今天这个门，我说了算">
     <label class="fl">锁页副标题</label>
@@ -5226,10 +5222,11 @@ VIEWS.applock = function () {
     </div>
   </div>
   <div class="card"><h3>怎么开锁</h3>
-    <div class="tiny" style="line-height:1.9">1. 打开被锁应用 → 弹出锁页，只有密码输入框。<br>
-    2. 点「去 Float 找 TA」回聊天室，和 TA 说话/求情。<br>
-    3. 好感度达到阈值后，TA 可能把密码告诉你；密码不会显示在设置页、通知或锁页。<br>
-    4. 回到锁页输入密码。输错没有提示，每次锁应用都会换新密码。</div>
+    <div class="tiny" style="line-height:1.9">1. 打开被锁应用 → 弹出锁页，只有密码输入框，没有紧急退出。<br>
+    2. 点「去找 TA 求情」回聊天室和 TA 说话。<br>
+    3. 信任分 ≥ ${threshold}：TA 可以直接把密码告诉你或解锁。<br>
+    4. 信任分不足：TA 可以布置惩罚库里的证据任务（拍照/截图/文字证据，由 TA 判定），或给 1-5 分钟临时通行；到期仍会自动解锁。<br>
+    5. 密码不会显示在设置页、通知或锁页。</div>
   </div>`;
 };
 VIEWS.setup = function () {
@@ -7613,7 +7610,7 @@ VIEWS.me = function () {
     <div class="tiny mt6">转账 / 送礼类会先弹锁定页让你确认（可直接执行，也能用「完成一件事」或「再约一段专注」补救免掉）；超过 ${Number(cfg('punishAutoSec') != null ? cfg('punishAutoSec') : 300)} 秒没确认才自动扣款。可在「我的 → 监督与惩罚」改这个秒数。</div></div>
   <div class="card">
     <div class="row between"><h3>惩罚库</h3><button class="btn sm" data-act="editPunishItem">＋ 添加</button></div>
-    <div class="sub">7 种惩罚类型（转账/答题/礼物/抄写/反思/做事/打卡），触发时抽一项执行；数量金额都能改。</div>
+    <div class="sub">5 种惩罚类型（转账/答题/礼物/反思/做事），触发时抽一项执行；数量金额都能改。</div>
     <div class="mt10">${lib.map(p => `<div class="item"><div class="ic">${PUNISH_ICON[p.kind] || '⚙️'}</div>
       <div class="grow"><div style="font-size:13px">${esc(p.title)} <span class="tiny">${esc(punKindLabel(p.kind))}</span></div>
       <div class="tiny">${punSummary(p)}</div></div>
@@ -8282,14 +8279,12 @@ VIEWS.help = function () {
   <details class="card"><summary><span>所有 AI 生成都留档</span></summary>
     <div class="tiny" style="line-height:1.8">本 APP 每一次调用大模型都会记录在「我的 → 生成记录」：陪伴台词、催问进度、角色自己的任务、TA 应你的邀请、出题与解析、私密答疑、惩罚台词与批改、奖励申请与兜底台词、睡眠报告、哄睡语、睡前闲聊、睡前故事、叫醒台词、以及几种壁纸的生图提示词。每条都能看完整的提示词和模型返回、复制全文、单独删除或整体清空；保留上限可自己改（默认最近 200 条）。<br>留档只存在本机（IndexedDB），不会上传。</div></details>
   <details class="card"><summary><span>惩罚有哪些类型</span></summary>
-    <div class="tiny" style="line-height:1.8">7 种，都能自定义参数：<br>
+    <div class="tiny" style="line-height:1.8">5 种，都能自定义参数：<br>
     💸 <b>转账给角色</b>（金额，会尝试真实扣款，钱包不可用可仅记账）<br>
     ✍️ <b>完成练习题</b>（题量、达标正确率）<br>
     🎁 <b>购买礼物</b>（礼物名、价格）<br>
-    📝 <b>抄写指定内容</b>（抄写文本、遍数；按去标点字数校验）<br>
     📄 <b>写反思／检讨</b>（最少字数）<br>
-    🏃 <b>做一件具体的事</b>（做完点确认）<br>
-    ⏰ <b>限时打卡</b>（总时长、间隔、次数；必须按时回来点「我在」）</div></details>
+    🏃 <b>做一件具体的事</b>（做完点确认）</div></details>
   <details class="card"><summary><span>睡眠计时页怎么看（详情）</span></summary>
     <div class="tiny" style="line-height:1.8">开始睡眠后，计时页从上到下：<br>
     ① <b>计时与时长</b> —— 总 / 酝酿 / 睡眠三个数字实时走；<br>
@@ -8716,7 +8711,7 @@ Object.assign(ACTIONS, {
 /* v1.9.2 校验标记 J */
 const PUNISH_KINDS = [
   ['pay', '转账给角色'], ['quiz', '完成练习题'], ['gift', '购买礼物'],
-  ['txt', '抄写指定内容'], ['essay', '写反思 / 检讨'], ['act', '做一件具体的事'], ['checkin', '限时打卡']
+  ['essay', '写反思 / 检讨'], ['act', '做一件具体的事']
 ];
 const PUNISH_ICON = { pay: '💸', quiz: '✍️', gift: '🎁', txt: '📝', essay: '📄', act: '🏃', checkin: '⏰' };
 function punKindLabel(k) { const hit = PUNISH_KINDS.filter(x => x[0] === k)[0]; return hit ? hit[1] : '自定义'; }
@@ -17884,15 +17879,7 @@ async function boot() {
     await loadSettings();
     await loadChars();
     await loadAll();
-    /* 小手段的好感度缓存可能停在 0：用户关掉专注 APP 后仍在聊天，监听器不在。
-       打开时从最近私聊的状态值同步一次，避免设置页永远显示 0。 */
-    try {
-      const affinity = await appLockChatAffinity((appLockRule() && appLockRule().charId) || anyCharId());
-      if (affinity > appLockScore()) {
-        S.settings.appLockAffection = affinity;
-        await saveSettings(true);
-      }
-    } catch (e) { }
+    await refreshAppLockTrust();
     await consumeScheduledFocus();
     clearBadge();
     S.lastSleepWallRef = cfg('lastSleepWallRef') || '';
@@ -19045,20 +19032,8 @@ function registerTools() {
   });
   /* 角色小手段：只有好感度达到用户设定阈值，才允许把密码告诉用户。
      密码不在设置页/锁页/通知里展示；这里返回给角色，由角色决定说或继续逗。 */
-  API.tools.handle('revealAppLockPassword', async (args, ctx) => {
-    await ensureBasics();
-    const rule = appLockRule();
-    if (!rule || !rule.active) return { success: false, error: '现在没有角色小手段在生效', userNotice: '现在没有锁住的应用' };
-    const threshold = clamp(Number(rule.threshold || cfg('appLockThreshold') || 60), 0, 100);
-    const cid = (ctx && ctx.characterId) || rule.charId || anyCharId();
-    const score = Math.max(appLockScore(), await appLockChatAffinity(cid));
-    if (score < threshold) {
-      return { success: false, error: '好感度不够，还不能告诉他密码', userNotice: 'TA 现在还不肯告诉你' };
-    }
-    const r = await sdk(() => API.device.appLockReveal(), null);
-    if (!r || r.ok !== true || !r.password) return { success: false, error: '密码读取失败', userNotice: 'TA 现在拿不出密码' };
-    return { success: true, data: { password: String(r.password), app: rule.label || rule.target }, userNotice: 'TA 把密码告诉你了' };
-  });
+  /* 旧版密码工具已移除：改由宿主内置「告诉应用锁密码」按信任分校验。 */
+  API.tools.handle('revealAppLockPassword', async () => ({ success: false, error: '请使用内置角色锁应用工具中的「告诉应用锁密码」（按信任分与任务判定）', userNotice: 'TA 需要查看信任分' }));
   /* 角色/现实桥主动锁应用：app 可以是显示名或包名；密码仍由原生生成。 */
   API.tools.handle('startAppLock', async (args, ctx) => {
     await ensureBasics();
@@ -19075,14 +19050,13 @@ function registerTools() {
       || apps.find(x => norm(x.label).indexOf(norm(wanted)) >= 0 || norm(wanted).indexOf(norm(x.label)) >= 0);
     if (!app) return { success: false, error: '找不到应用：' + wanted, userNotice: '找不到「' + wanted + '」' };
     const cid = (ctx && ctx.characterId) || anyCharId();
-    const threshold = clamp(Number((args && args.threshold) || cfg('appLockThreshold') || 60), 0, 100);
     const before = appLockRule();
-    await startPlayfulAppLock({ label: app.label, pkg: app.package }, cid, threshold);
+    await startPlayfulAppLock({ label: app.label, pkg: app.package }, cid);
     const after = appLockRule();
     if (!after || !after.active || (before && after.startedAt === before.startedAt)) {
       return { success: false, error: '锁应用失败', userNotice: '小手段没启动' };
     }
-    return { success: true, data: { app: app.label, package: app.package, threshold }, userNotice: '把「' + app.label + '」锁上了，密码只有你知道' };
+    return { success: true, data: { app: app.label, package: app.package }, userNotice: '把「' + app.label + '」锁上了，密码只有你知道' };
   });
   /* 7) 角色判定通行证查岗结果：pass +2；violation 收回通行证并 -10 */
   API.tools.handle('passVerdict', async (args, ctx) => {
@@ -19140,16 +19114,7 @@ function startInviteListener() {
       try {
         const msg = (payload && payload.message) || null;
         if (!msg) return;
-        if (msg.role !== 'assistant') {
-          /* 角色小手段：用户每次在 Float 聊天室说话，好感度涨一点；
-             达到用户设的阈值后，角色工具才允许揭示密码。 */
-          if (msg.role === 'user' && appLockRule() && appLockRule().active) {
-            S.settings.appLockAffection = Math.min(100, appLockScore() + 1);
-            await saveSettings(true);
-            if (S.view === 'applock') render();
-          }
-          return;
-        }
+        if (msg.role !== 'assistant') return;
         const text = String(msg.content || msg.text || '');
         if (!text || (text.indexOf('陪睡') < 0 && text.indexOf('约专注') < 0)) return;
         await ensureBasics();

@@ -1,8 +1,10 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 
+import { AutoBackupScheduler } from "@/components/auto-backup-scheduler";
 import { ChatPluginBootstrap } from "@/components/chat-plugin-bootstrap";
 import { ChatReasoningVisibilityController } from "@/components/chat-reasoning-visibility-controller";
+import { StoragePersistence } from "@/components/storage-persistence";
 import { CSSImportEnhancer } from "@/components/css-import-enhancer";
 import { NetlifyBadgeKiller } from "@/components/netlify-badge-killer";
 import { PWAManifestInjector } from "@/components/pwa-manifest-injector";
@@ -48,6 +50,8 @@ export default function RootLayout({
       </head>
       <body>
         <NetlifyBadgeKiller />
+        <StoragePersistence />
+        <AutoBackupScheduler />
         <PWAManifestInjector />
         <PWARegistrar />
         <DeviceCompatibilityBootstrap />

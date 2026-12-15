@@ -30,7 +30,26 @@ type RequestBody = {
   duration?: number;
   lyrics?: string;
   prompt?: string;
+  pageNum?: number;
+  pageSize?: number;
+  cursor?: string;
+  workflowId?: string;
+  url?: string;
 };
+
+/** 封面图允许的 CDN 域名（只允许来自海绵/字节系的图片地址，避免成为任意 URL 转发器）。 */
+function readCoverUrl(value: unknown): string | null {
+  const url = readMediaUrl(value);
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (!/(^|\.)(douyuedui\.com|haimian\.com|haimianyinyue\.com|douyinpic\.com|byteimg\.com|pstatp\.com)$/.test(host)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 /** 成品地址必须是 https，且是一个看起来普通的公网域名（挡住 IP 的各种写法和内网主机名）。 */
 function readMediaUrl(value: unknown): string | null {
@@ -291,6 +310,56 @@ async function handleJson(request: Request) {
         },
       });
       return NextResponse.json({ ok: true, data }, { headers: { "Cache-Control": "no-store" } });
+    }
+    case "user-songs": {
+      // 账号里的作品列表（GET，按页取）。只允许有限页数/每页数量。
+      const pageNum = Math.max(1, Math.min(100, Math.floor(Number(body.pageNum) || 1)));
+      const pageSize = Math.max(1, Math.min(50, Math.floor(Number(body.pageSize) || 20)));
+      const data = await callHaimian(cookie, "GET", "/jd/api/v1/generate/user_song_list", {
+        query: { page_num: String(pageNum), page_size: String(pageSize) },
+        timeoutMs: 60_000,
+      });
+      return NextResponse.json({ ok: true, data }, { headers: { "Cache-Control": "no-store" } });
+    }
+    case "user-drafts": {
+      // 账号里的草稿箱列表（POST，分页参数放在 query 上，与海绵网页一致）。
+      const pageSize = Math.max(1, Math.min(50, Math.floor(Number(body.pageSize) || 20)));
+      const cursor = optionalText(body.cursor, 160);
+      const data = await callHaimian(cookie, "POST", "/jd/api/v1/generate/user_drafts", {
+        query: { page_size: String(pageSize), ...(cursor ? { cursor } : {}) },
+        timeoutMs: 60_000,
+      });
+      return NextResponse.json({ ok: true, data }, { headers: { "Cache-Control": "no-store" } });
+    }
+    case "user-draft-detail": {
+      const workflowId = optionalText(body.workflowId, 64);
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(workflowId)) return jsonError("草稿 workflow_id 格式不正确。");
+      const data = await callHaimian(cookie, "GET", `/jd/api/v1/generate/user_draft/${workflowId}`, { timeoutMs: 60_000 });
+      return NextResponse.json({ ok: true, data }, { headers: { "Cache-Control": "no-store" } });
+    }
+    case "cover": {
+      // 把海绵 CDN 上的封面取回来存到本机媒体库；只转发白名单域名的图片。
+      const target = readCoverUrl(body.url);
+      if (!target) return jsonError("封面地址不是海绵音乐的图片地址。", 400);
+      const upstream = await fetch(target, {
+        headers: { "User-Agent": USER_AGENT, Accept: "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8" },
+        cache: "no-store",
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!upstream.ok || !upstream.body) {
+        await upstream.body?.cancel();
+        return jsonError(`获取封面失败（HTTP ${upstream.status}）。`, 502);
+      }
+      if (upstream.url && !readCoverUrl(upstream.url)) {
+        await upstream.body.cancel();
+        return jsonError("封面地址跳转到了不认识的站点。", 502);
+      }
+      return new Response(upstream.body, {
+        headers: {
+          "Content-Type": upstream.headers.get("content-type") || "image/webp",
+          "Cache-Control": "no-store",
+        },
+      });
     }
     case "task": {
       if (!/^[\w-]{1,160}$/.test(String(body.taskId || ""))) return jsonError("任务 ID 格式不正确。");

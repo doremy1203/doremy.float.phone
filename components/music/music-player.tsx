@@ -17,6 +17,8 @@ import {
 import MusicCommentsPage from "./music-comments";
 import MusicArtistPage from "./music-artist";
 import { loadMusicBg, playerBgStyle, MUSIC_BG_EVENT, type MusicBgConfig } from "@/lib/music-bg";
+import { downloadMusicTrack } from "@/lib/music-download";
+import { getTrackPlayCount } from "@/lib/music-stats";
 
 const PLAY_MODE_ICONS: Record<PlayMode, { svg: string; label: string }> = {
     sequence: {
@@ -482,7 +484,7 @@ export default function MusicPlayer() {
                     </button>
                 </div>
                 <div className="mp-top-actions">
-                    <button className="music-player-ctrl-btn mp-top-btn" onClick={togglePlayerStyle} title={playerStyle === "vinyl" ? "切换现代样式" : "切换黑胶样式"}>
+                    <button className="music-player-ctrl-btn mp-top-btn" onClick={() => view === "lyrics" ? setView("cover") : togglePlayerStyle()} title={view === "lyrics" ? "返回封面" : (playerStyle === "vinyl" ? "切换现代样式" : "切换黑胶样式")}>
                         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
                             <circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="2.5" fill="currentColor" stroke="none" />
                         </svg>
@@ -504,7 +506,7 @@ export default function MusicPlayer() {
             {/* Body — cover / vinyl / glow lyrics */}
             <div className="mp-body">
                 {view === "lyrics" ? (
-                    <div className="mp-lyrics-wrap" onClick={() => setView("cover")}>
+                    <div className="mp-lyrics-wrap" onClick={(e) => { if (e.target === e.currentTarget) setView("cover"); }}>
                         {hasLyrics ? (
                             <div className="mp-lyrics" ref={lyricsContainerRef} data-lyrics-version={lyricsVersion}>
                                 {parsedLyrics.current.map((line, i) => {
@@ -699,11 +701,22 @@ export default function MusicPlayer() {
                                         <span className="music-queue-item-idx">{idx + 1}</span>
                                         <div className="music-queue-item-info">
                                             <div className="music-queue-item-title">{t.title}</div>
-                                            <div className="music-queue-item-artist">{t.artist}</div>
+                                            <div className="music-queue-item-artist">
+                                                {t.artist}
+                                                {Math.max(0, Number(t.playCount) || 0, getTrackPlayCount(t.id)) > 0 ? ` · 播放 ${Math.max(0, Number(t.playCount) || 0, getTrackPlayCount(t.id))} 次` : ""}
+                                            </div>
                                         </div>
                                         {isCurrent && player.isPlaying && (
                                             <div className="music-wave music-queue-wave">{[0, 1, 2].map(i => <span key={i} className="music-wave-bar" style={{ animationDelay: `${i * 0.15}s` }} />)}</div>
                                         )}
+                                        <button
+                                            className="music-queue-item-del"
+                                            title="下载音频"
+                                            aria-label={`下载 ${t.title}`}
+                                            onClick={e => { e.stopPropagation(); void downloadMusicTrack(t).then(result => showMusicToast(result.message, 2400)); }}
+                                        >
+                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 21h14" /></svg>
+                                        </button>
                                         {!isCurrent && (
                                             <button
                                                 className="music-queue-item-del"

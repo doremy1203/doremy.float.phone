@@ -353,3 +353,133 @@ export async function downloadHaimianSong(cookie: string, vid: string): Promise<
     if (!blob.size) throw new Error("下载到的成品是空文件，请重新生成。");
     return { audio: blob, url: urls[0] };
 }
+
+// ── 我的作品 / 草稿箱同步 ──────────────────────────────────────────────
+
+export type HaimianRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is HaimianRecord {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseRecord(value: unknown): HaimianRecord | null {
+    if (isRecord(value)) return value;
+    if (typeof value === "string") {
+        try {
+            const parsed = JSON.parse(value) as unknown;
+            return isRecord(parsed) ? parsed : null;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+/** 海绵账号里的作品列表（逐页取完，最多 10 页）。 */
+export async function listHaimianUserSongs(cookie: string): Promise<HaimianRecord[]> {
+    const pageSize = 20;
+    const items: HaimianRecord[] = [];
+    for (let pageNum = 1; pageNum <= 10; pageNum += 1) {
+        const data = await callProxy<{ data?: { song_list?: unknown; count?: unknown } }>(cookie, "user-songs", { pageNum, pageSize }, 60_000);
+        const list = Array.isArray(data.data?.song_list) ? data.data!.song_list.filter(isRecord) : [];
+        items.push(...list);
+        const total = Number(data.data?.count);
+        if (list.length < pageSize) break;
+        if (Number.isFinite(total) && total > 0 && items.length >= total) break;
+    }
+    return items;
+}
+
+/** 海绵账号里的草稿箱列表（cursor 分页）。 */
+export async function listHaimianUserDrafts(cookie: string): Promise<HaimianRecord[]> {
+    const pageSize = 20;
+    const items: HaimianRecord[] = [];
+    let cursor = "";
+    for (let page = 0; page < 10; page += 1) {
+        const data = await callProxy<{ data?: { draft_brief_list?: unknown; cursor?: unknown; has_more?: unknown } }>(
+            cookie,
+            "user-drafts",
+            { pageSize, ...(cursor ? { cursor } : {}) },
+            60_000,
+        );
+        const list = Array.isArray(data.data?.draft_brief_list) ? data.data!.draft_brief_list.filter(isRecord) : [];
+        items.push(...list);
+        const next = typeof data.data?.cursor === "string" ? data.data.cursor : data.data?.cursor != null ? String(data.data.cursor) : "";
+        if (!data.data?.has_more || !next || next === cursor || list.length < pageSize) break;
+        cursor = next;
+    }
+    return items;
+}
+
+/** 单个草稿的详情（里面才带成品 vid、歌词、逐句时间轴）。 */
+export async function getHaimianDraftDetail(cookie: string, workflowId: string): Promise<HaimianRecord | null> {
+    if (!workflowId.trim()) return null;
+    const result = await callProxy<{ data?: { draft_detail_info?: unknown } }>(cookie, "user-draft-detail", { workflowId: workflowId.trim() }, 60_000);
+    return parseRecord(result.data?.draft_detail_info);
+}
+
+/** 把封面图取回来；先走本站转发（避免 CDN 防盗链/跨域），失败再试直连。 */
+export async function fetchHaimianCoverBlob(cookie: string, url: string): Promise<Blob> {
+    if (!/^https:\/\//i.test(url)) throw new Error("封面地址不是 https。");
+    const normalizedCookie = normalizeHaimianCookie(cookie);
+    if (!normalizedCookie) throw new Error("请先在下方填写海绵音乐 Cookie。");
+    let proxyError = "";
+    try {
+        const response = await fetch("/api/music/haimian", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cookie: normalizedCookie, action: "cover", url }),
+            signal: AbortSignal.timeout(90_000),
+        });
+        if (response.ok) {
+            const blob = await response.blob();
+            if (blob.size > 0) return blob;
+        } else {
+            const result = await response.json().catch(() => ({})) as { error?: string };
+            proxyError = result.error || `HTTP ${response.status}`;
+        }
+    } catch (error) {
+        proxyError = error instanceof Error ? error.message : String(error);
+    }
+    try {
+        const direct = await fetch(url, { referrerPolicy: "no-referrer", signal: AbortSignal.timeout(60_000) });
+        if (direct.ok) {
+            const blob = await direct.blob();
+            if (blob.size > 0) return blob;
+        }
+    } catch { /* 直连也失败，下面统一报错 */ }
+    throw new Error(proxyError ? `获取封面失败：${proxyError}` : "获取封面失败");
+}
+
+/** 海绵的逐句 utterances（可能是 JSON 字符串或数组，时间通常是毫秒）转成 LRC。 */
+export function lrcFromHaimianUtterances(value: unknown): string {
+    let parsed: unknown = value;
+    if (typeof value === "string") {
+        const raw = value.trim();
+        if (!raw) return "";
+        try { parsed = JSON.parse(raw); } catch { return ""; }
+    }
+    if (!Array.isArray(parsed)) return "";
+    const rows = parsed.flatMap((entry) => {
+        if (!isRecord(entry)) return [];
+        const text = readString(entry.text) || readString(entry.lyric) || readString(entry.content);
+        const startRaw = Number(entry.start_time ?? entry.startTime ?? entry.start_ms ?? entry.start ?? entry.time);
+        if (!text || !Number.isFinite(startRaw) || startRaw < 0) return [];
+        return [{ startRaw, text }];
+    });
+    if (!rows.length) return "";
+    const maxStart = Math.max(...rows.map((row) => row.startRaw));
+    // 海绵接口里 1330 表示 1.33 秒（毫秒）；很旧的字段偶尔给秒，按数值大小兼容。
+    const toSeconds = maxStart > 1000 ? (raw: number) => raw / 1000 : (raw: number) => raw;
+    const toLrc = (seconds: number, text: string) => {
+        const centis = Math.max(0, Math.round(seconds * 100));
+        const minutes = Math.floor(centis / 6000);
+        const secs = Math.floor((centis % 6000) / 100);
+        const cs = centis % 100;
+        return `[${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}]${text.replace(/\r?\n/g, " ").trim()}`;
+    };
+    return rows
+        .sort((a, b) => a.startRaw - b.startRaw)
+        .map((row) => toLrc(toSeconds(row.startRaw), row.text))
+        .join("\n");
+}
