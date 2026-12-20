@@ -24,6 +24,12 @@ tools/weixin-local-assistant/config.txt
 自定义APP制作说明-完整版.md
 自定义APP制作说明-完整版改.md
 
+# Android APK 签名密钥：只应存在于本地 / GitHub Secrets，绝不入库
+*.jks
+*.keystore
+key.properties
+signing-keys/
+
 # Tailscale serve cert files (written into cwd by `tailscale cert`)
 *.ts.net.crt
 *.ts.net.key

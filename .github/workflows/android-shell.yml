@@ -44,6 +44,22 @@ jobs:
       - name: Build APKs
         run: gradle -p android-shell assembleDebug assembleRelease
 
+      # 配了密钥却产出未签名包，说明签名配置没生效，直接失败而不是悄悄上传
+      - name: Verify release signature
+        if: ${{ env.SHELL_KEYSTORE_BASE64 != '' }}
+        run: |
+          APK=$(ls android-shell/app/build/outputs/apk/release/*.apk | head -1)
+          echo "检查 $APK"
+          case "$APK" in
+            *unsigned*) echo "::error::release APK 未签名，请检查四个签名 Secret 是否完整"; exit 1 ;;
+          esac
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK"
+          else
+            echo "未找到 apksigner，跳过深度校验（文件名已确认不是 unsigned）"
+          fi
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
