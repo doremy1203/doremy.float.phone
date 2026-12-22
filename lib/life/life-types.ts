@@ -322,6 +322,8 @@ export type LifeSceneState = {
   images?: LifeSceneImage[];
   /** AI-maintained summary of what is currently true in this specific scene; separate from the location dossier and raw chat log. */
   currentDescription?: string;
+  /** 当前现场描述最后更新时间（ISO）；提示词据此判断描述是否已经过时。 */
+  currentDescriptionUpdatedAt?: string;
   /** 角色回合计数：用于按 sceneDescriptionInterval 节流「现场更新」观察记录；描述本身每轮更新。 */
   sceneDescriptionTurnCount?: number;
   /** Last scene-state fingerprint successfully auto-rendered; prevents duplicate cost after reopening. */

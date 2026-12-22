@@ -396,6 +396,7 @@ async function buildGroupChatPromptMessages(
         excludeGroupSessionId: isOfflineMode ? undefined : session.id,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         includeNativeToolHistory: usesNativeActions,
+        // 线下“原文”模式保留已选最近 N 轮的完整正文；数量限制在 buildOfflinePromptHistory 中完成。
         preserveHistory: isOfflineMode && session.offlineHistoryMode !== "summary",
         promptTimestampOptions: groupPromptTimestampOptions,
     });

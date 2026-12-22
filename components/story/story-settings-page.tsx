@@ -18,6 +18,7 @@ import {
 import type { Character } from "@/lib/character-types";
 import type { PresetConfig } from "@/lib/settings-types";
 import type { StoryCharacterSettings, StoryGroup, StoryProseStyleScheme, StoryQuickInputScheme, StorySchemeRepository, StorySession, StoryTailScheme, StoryUiPrefs } from "@/lib/story-storage";
+import { DEFAULT_STORY_HISTORY_RAW_LIMIT, MAX_STORY_HISTORY_RAW_LIMIT, normalizeStoryHistoryRawLimit } from "@/lib/story-history-limit";
 import {
   STORY_DEFAULT_STATUS_RENDER,
   STORY_DEFAULT_THEATER_RENDER,
@@ -87,6 +88,7 @@ function normalizeSettings(value: StoryCharacterSettings, repo: StorySchemeRepos
     maxChars: value.maxChars ?? 1500,
     userPerspective: value.userPerspective || "second",
     storyHistoryMode: value.storyHistoryMode === "memory" ? "memory" : "raw",
+    storyHistoryRawLimit: normalizeStoryHistoryRawLimit(value.storyHistoryRawLimit),
     storyHistoryTokenBudget: Math.round(Math.min(1_000_000, Math.max(0, Number(value.storyHistoryTokenBudget) || 0))),
     // 启用选择超出仓库范围时回落：旧 id → 按旧文风名匹配 → 首个方案
     activeProseStyleSchemeId: repo.proseStyleSchemes.some((item) => item.id === value.activeProseStyleSchemeId)
@@ -157,6 +159,37 @@ function ProseStyleEditor({
         />
       ) : null}
     </div>
+  );
+}
+
+function StoryHistoryRawLimitInput({ value, onCommit }: { value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+  const commitDraft = () => {
+    const trimmed = draft.trim();
+    const next = normalizeStoryHistoryRawLimit(trimmed === "" ? undefined : trimmed);
+    onCommit(next);
+    setDraft(String(next));
+  };
+  return (
+    <label>
+      <span>最近历史条数（0 = 不传，默认 {DEFAULT_STORY_HISTORY_RAW_LIMIT}）</span>
+      <input
+        type="number"
+        min={0}
+        max={MAX_STORY_HISTORY_RAW_LIMIT}
+        step={1}
+        inputMode="numeric"
+        value={draft}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); commitDraft(); }}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+      />
+    </label>
   );
 }
 
@@ -669,12 +702,13 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
               <option value="memory">记忆压缩（按短期/长期/核心记忆）</option>
             </select>
           </label>
-          <p className="story-settings-note">完整原文会保留当前分线历史消息的完整正文，不再被全局短期记忆截断值裁掉；剧情摘要仍进入项目统一的短期时间轴、长期记忆和核心记忆。多人剧情的其他角色记忆仍按下方注入开关与条数去重注入。</p>
-          {(normalized.storyHistoryMode || "raw") === "raw" && (
-            <div className="story-number-grid">
+          <p className="story-settings-note">剧情历史只会把最近 N 条本分线消息送进提示词，避免旧剧情无限累积；0 = 不传历史。原文模式会保留这 N 条的完整正文，不再被全局短期记忆截断值裁掉；剧情摘要仍进入项目统一的短期时间轴、长期记忆和核心记忆。多人剧情的其他角色记忆仍按下方注入开关与条数去重注入。</p>
+          <div className="story-number-grid">
+            <StoryHistoryRawLimitInput value={normalized.storyHistoryRawLimit ?? DEFAULT_STORY_HISTORY_RAW_LIMIT} onCommit={(storyHistoryRawLimit) => patchSettings({ storyHistoryRawLimit })} />
+            {(normalized.storyHistoryMode || "raw") === "raw" && (
               <StoryHistoryBudgetInput value={normalized.storyHistoryTokenBudget ?? 0} onCommit={(storyHistoryTokenBudget) => patchSettings({ storyHistoryTokenBudget })} />
-            </div>
-          )}
+            )}
+          </div>
           <ProseStyleEditor schemes={repo.proseStyleSchemes} activeId={normalized.activeProseStyleSchemeId!} onChange={(proseStyleSchemes, activeProseStyleSchemeId) => { patchRepo({ proseStyleSchemes }); patchSettings({ activeProseStyleSchemeId }); }} />
         </SettingCard>
 

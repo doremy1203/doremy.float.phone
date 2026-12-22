@@ -69,7 +69,9 @@ export function consolidateLifeScenes(state: VirtualLifeState): VirtualLifeState
     }
     if (images.length) keeper.images = images;
     if (!keeper.currentDescription) {
-      keeper.currentDescription = ordered.map(scene => scene.currentDescription).find(Boolean);
+      const descriptionSource = ordered.find(scene => Boolean(scene.currentDescription));
+      keeper.currentDescription = descriptionSource?.currentDescription;
+      keeper.currentDescriptionUpdatedAt = descriptionSource?.currentDescriptionUpdatedAt;
     }
     keepers.push(keeper);
   }

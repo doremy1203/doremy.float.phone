@@ -1982,7 +1982,7 @@ export async function buildChatPromptMessages(
         includeTimeline: options?.isolatedPromptContext !== true,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
-        // 线下“原文”模式完整保留线下历史；线上聊天等时间线事件仍按短期记忆预算注入。
+        // 线下“原文”模式保留已选最近 N 轮的完整正文；线上聊天等时间线事件仍按短期记忆预算注入。
         preserveHistory: isOfflineMode && session.offlineHistoryMode !== "summary",
         promptTimestampOptions,
     });

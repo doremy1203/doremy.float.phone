@@ -38,6 +38,7 @@ import {
     type GroupAdminAction,
 } from "@/lib/group-admin";
 import { clearChatOfflineTurns, loadChatOfflineTurns } from "@/lib/chat-offline-storage";
+import { DEFAULT_OFFLINE_HISTORY_LIMIT, MAX_OFFLINE_HISTORY_LIMIT, normalizeOfflineHistoryLimit } from "@/lib/offline-prompt-builder";
 import { removeChatSessionCompletely } from "@/lib/chat-session-remove";
 import { triggerDeleteFriendReaction } from "@/lib/friend-request-engine";
 import { loadCharacters, saveCharacters } from "@/lib/character-storage";
@@ -283,6 +284,36 @@ function getSearchHaystack(msg: ChatMessage): string {
     ].filter(Boolean).join("\n");
 }
 
+function OfflineHistoryLimitInput({ value, onCommit }: { value: number; onCommit: (value: number) => void }) {
+    const [draft, setDraft] = useState(String(value));
+    const [focused, setFocused] = useState(false);
+    useEffect(() => {
+        if (!focused) setDraft(String(value));
+    }, [value, focused]);
+    const commitDraft = () => {
+        const trimmed = draft.trim();
+        const next = normalizeOfflineHistoryLimit(trimmed === "" ? undefined : trimmed);
+        setDraft(String(next));
+        onCommit(next);
+    };
+    return (
+        <input
+            type="number"
+            min={0}
+            max={MAX_OFFLINE_HISTORY_LIMIT}
+            step={1}
+            inputMode="numeric"
+            aria-label="线下历史最多传入轮数"
+            value={draft}
+            onFocus={() => setFocused(true)}
+            onBlur={() => { setFocused(false); commitDraft(); }}
+            onChange={event => setDraft(event.target.value)}
+            onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }}
+            className="ui-input h-8 w-16 text-center"
+        />
+    );
+}
+
 function ChatInfoIcon({ icon: Icon, color }: { icon: LucideIcon; color: string }) {
     return (
         <span className="chat-info-icon" style={chatInfoIconStyle(color)}>
@@ -432,6 +463,7 @@ export function ChatSettingsPanel({
     const [bilingualTranslationEnabled, setBilingualTranslationEnabled] = useState(session.bilingualTranslationEnabled !== false);
     const [offlineSummaryRetry, setOfflineSummaryRetry] = useState(session.offlineSummaryRetry !== false);
     const [offlineHistoryMode, setOfflineHistoryMode] = useState<"raw" | "summary">(session.offlineHistoryMode === "summary" ? "summary" : "raw");
+    const [offlineHistoryLimit, setOfflineHistoryLimit] = useState(() => normalizeOfflineHistoryLimit(session.offlineHistoryLimit));
     const [collapseBilingualTranslation, setCollapseBilingualTranslation] = useState(session.collapseBilingualTranslation !== false);
     const [discardInvalidStickers, setDiscardInvalidStickers] = useState(session.discardInvalidStickers === true);
     // 流式生成：按会话区分（线上/线下），存 ChatSession 字段，默认关
@@ -1492,7 +1524,7 @@ export function ChatSettingsPanel({
                             <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
                             <div className="menu-label-group">
                                 <span className="menu-label">线下历史注入方式</span>
-                                <span className="menu-desc">仅当前会话：原文=完整传之前每轮线下正文（推荐，不被短期记忆预算截断；线上聊天等其他记录仍按短期记忆预算注入）；仅摘要=只注入每轮 summary 并受短期记忆预算限制</span>
+                                <span className="menu-desc">仅当前会话：原文=把最近 N 轮线下正文完整传给模型（不按短期记忆预算截断；线上聊天等其他记录仍按短期记忆预算注入）；仅摘要=只注入最近 N 轮的 summary 并受短期记忆预算限制</span>
                             </div>
                             <div className="menu-right">
                                 <select
@@ -1505,9 +1537,25 @@ export function ChatSettingsPanel({
                                         updateSession({ offlineHistoryMode: next });
                                     }}
                                 >
-                                    <option value="raw">原文（默认，完整传）</option>
+                                    <option value="raw">原文（默认，最近 N 轮）</option>
                                     <option value="summary">仅摘要</option>
                                 </select>
+                            </div>
+                        </div>
+                        <div className="menu-item">
+                            <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">线下历史最多传入轮数</span>
+                                <span className="menu-desc">仅当前会话：只把最近这么多轮线下记录传给模型，避免很久以前的旧记录全塞进去；0 = 不传任何历史，默认 {DEFAULT_OFFLINE_HISTORY_LIMIT} 轮</span>
+                            </div>
+                            <div className="menu-right">
+                                <OfflineHistoryLimitInput
+                                    value={offlineHistoryLimit}
+                                    onCommit={next => {
+                                        setOfflineHistoryLimit(next);
+                                        updateSession({ offlineHistoryLimit: next });
+                                    }}
+                                />
                             </div>
                         </div>
                         <button className="menu-item" onClick={() => setShowScreenEffects(true)}>

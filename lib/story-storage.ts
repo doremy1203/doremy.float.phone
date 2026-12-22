@@ -308,7 +308,9 @@ export type StoryCharacterSettings = {
   userPerspective?: "second" | "third" | "username";
   /** 剧情历史注入方式：raw=完整原文（默认推荐），memory=按短期/长期/核心记忆压缩。 */
   storyHistoryMode?: "raw" | "memory";
-  /** 完整原文模式下的历史 Token 上限；0 或未设置表示不限制（完整传原文）。 */
+  /** 当前分线历史最多传入最近多少条消息（原文/记忆模式都受限）；0 = 不传，未设置默认 12 条。 */
+  storyHistoryRawLimit?: number;
+  /** 原文模式下的历史 Token 上限；0 或未设置表示不额外限制（仍受上面的条数上限约束）。 */
   storyHistoryTokenBudget?: number;
   proseStyle?: string;
   proseStylePrompt?: string;

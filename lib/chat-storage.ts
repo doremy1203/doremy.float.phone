@@ -90,6 +90,8 @@ export type ChatSession = {
     offlineSummaryRetry?: boolean;
     /** 线下历史注入方式：raw=保留完整原文（默认），summary=只注入每轮 summary。 */
     offlineHistoryMode?: "raw" | "summary";
+    /** 线下历史最多注入最近多少轮（原文/摘要模式都生效）；0 = 不传，未设置默认 10 轮。 */
+    offlineHistoryLimit?: number;
     /**
      * 角色专属提示音（私聊聊天信息里设置）。按种类覆盖全局聊天信息里的同名配置：
      * 会话里显式设置的字段优先，其余（音频来源、子开关等）继承全局；群聊暂无设置入口。

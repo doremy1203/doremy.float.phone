@@ -31,6 +31,7 @@ const TEMPLATE_FIELDS = [
   "maxChars",
   "userPerspective",
   "storyHistoryMode",
+  "storyHistoryRawLimit",
   "storyHistoryTokenBudget",
   "activeProseStyleSchemeId",
   "activeStatusSchemeId",
@@ -77,6 +78,10 @@ function sanitizeTemplateSettings(value: unknown): StoryCharacterSettings {
   }
   if (source.storyHistoryMode === "raw" || source.storyHistoryMode === "memory") {
     settings.storyHistoryMode = source.storyHistoryMode;
+  }
+  if (source.storyHistoryRawLimit !== undefined && source.storyHistoryRawLimit !== null && source.storyHistoryRawLimit !== ""
+    && Number.isFinite(Number(source.storyHistoryRawLimit))) {
+    settings.storyHistoryRawLimit = Math.round(Math.min(200, Math.max(0, Number(source.storyHistoryRawLimit))));
   }
   if (source.storyHistoryTokenBudget !== undefined && Number.isFinite(Number(source.storyHistoryTokenBudget))) {
     settings.storyHistoryTokenBudget = Math.round(Math.min(1_000_000, Math.max(0, Number(source.storyHistoryTokenBudget))));

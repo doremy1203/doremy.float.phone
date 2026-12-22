@@ -16,6 +16,7 @@ import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memo
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { estimateTokens } from "./token-counter";
+import { normalizeStoryHistoryRawLimit } from "./story-history-limit";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { deriveStorySummaryFallback, parseStoryResponse } from "./story-parser";
@@ -281,6 +282,7 @@ async function buildStoryPromptMessages(
     independentStory: storyMemory?.independent,
   });
   const historyMode: "raw" | "memory" = settings?.storyHistoryMode === "memory" ? "memory" : "raw";
+  const rawHistoryLimit = normalizeStoryHistoryRawLimit(settings?.storyHistoryRawLimit);
   const rawHistoryTokenBudget = Math.max(0, Math.trunc(Number(settings?.storyHistoryTokenBudget) || 0));
   const limitRawHistory = (messages: ChatMessage[]): ChatMessage[] => {
     if (rawHistoryTokenBudget <= 0) return messages;
@@ -294,7 +296,9 @@ async function buildStoryPromptMessages(
     }
     return kept.reverse();
   };
-  const historyForContext = historyMode === "raw" ? limitRawHistory(historyMessages) : historyMessages;
+  // 无论原文还是记忆模式，都只把最近 N 条本分线历史送进提示词，避免旧剧情无限累积。
+  const recentHistoryMessages = rawHistoryLimit <= 0 ? [] : historyMessages.slice(-rawHistoryLimit);
+  const historyForContext = historyMode === "raw" ? limitRawHistory(recentHistoryMessages) : recentHistoryMessages;
   const allParticipantIds = Array.from(new Set([characterId, ...(participantIds || [])]))
     .filter((id) => loadCharacters().some((item) => item.id === id));
   const primaryParticipantSettings = resolveStoryParticipantMemorySettings(memorySettings, characterId);
@@ -313,7 +317,7 @@ async function buildStoryPromptMessages(
       includeStoryPublic: primaryParticipantSettings.injectShortTerm,
       timelineEntryLimit: primaryParticipantSettings.shortTermLimit || undefined,
       excludeStorySessionId: storyMemory?.sessionId,
-      // 完整原文模式：历史不被统一短期预算截断；时间线事件仍按角色短期记忆预算注入。
+      // 完整原文模式：已选的最近 N 条历史不被统一短期预算截断；时间线事件仍按角色短期记忆预算注入。
       preserveHistory: historyMode === "raw",
     })
     : {

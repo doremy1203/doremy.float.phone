@@ -7,6 +7,17 @@
 import type { ChatSession, ChatMessage } from "./chat-storage";
 import type { ChatOfflineTurn } from "./chat-offline-storage";
 
+/** 线下历史默认只传最近 10 轮，避免把很久以前的全部记录塞进提示词。 */
+export const DEFAULT_OFFLINE_HISTORY_LIMIT = 10;
+export const MAX_OFFLINE_HISTORY_LIMIT = 200;
+
+export function normalizeOfflineHistoryLimit(value: unknown): number {
+    if (value === undefined || value === null || value === "") return DEFAULT_OFFLINE_HISTORY_LIMIT;
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return DEFAULT_OFFLINE_HISTORY_LIMIT;
+    return Math.max(0, Math.min(MAX_OFFLINE_HISTORY_LIMIT, Math.trunc(parsed)));
+}
+
 export function formatOfflineTurnXml(turn: ChatOfflineTurn, mode: "raw" | "summary" = "raw"): string {
     if (mode === "summary") {
         const summary = turn.summary?.trim();
@@ -38,7 +49,11 @@ export function buildOfflinePromptHistory(
 ): ChatMessage[] {
     const history: ChatMessage[] = [];
     const historyMode: "raw" | "summary" = session.offlineHistoryMode === "summary" ? "summary" : "raw";
-    for (const turn of turns) {
+    // 原文和摘要模式都只取最近 N 轮：原文保留完整正文，摘要只取 summary。
+    // 0 表示不传任何历史，只发送本次输入。
+    const historyLimit = normalizeOfflineHistoryLimit(session.offlineHistoryLimit);
+    const selectedTurns = historyLimit <= 0 ? [] : turns.slice(-historyLimit);
+    for (const turn of selectedTurns) {
         const assistantAt = turn.createdAt;
         const userAtMs = new Date(turn.createdAt).getTime() - 1;
         const userAt = Number.isFinite(userAtMs) ? new Date(userAtMs).toISOString() : turn.createdAt;

@@ -1977,7 +1977,8 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
           "地点固定环境（不可改写成临时变化）：", location?.description || "",
           "固定布局：", location?.layout || "",
           "固定氛围：", location?.atmosphere || "",
-          "上一次现场描述（若有，保留仍然成立的细节并按新事实更新）：", scene.currentDescription || "尚无",
+          "上一次现场描述（若有，保留仍然成立的细节并按新事实更新）：",
+          (scene.currentDescriptionUpdatedAt ? `（上次更新于 ${new Date(scene.currentDescriptionUpdatedAt).toLocaleString("zh-CN", { hour12: false })}）\n` : "") + (scene.currentDescription || "尚无"),
           "当前在场者：", scene.participants.map(p => {
             const actor = p.ownerType === "player" ? null : characters.find(item => item.id === p.ownerId);
             return (actor?.name || (p.ownerType === "player" ? playerName : p.ownerId)) + "；活动：" + (p.activity || "未知");
@@ -2007,7 +2008,8 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
       const latest = stateRef.current;
       const latestScene = latest.scenes.find(item => item.id === sceneId);
       if (!latestScene) throw new Error("生成期间当前场景已不存在，未覆盖其他场景。");
-      commit({ ...latest, scenes: latest.scenes.map(item => item.id === sceneId ? { ...item, currentDescription: description, imageBrief: undefined, updatedAt: new Date().toISOString() } : item) });
+      const nowIso = new Date().toISOString();
+      commit({ ...latest, scenes: latest.scenes.map(item => item.id === sceneId ? { ...item, currentDescription: description, currentDescriptionUpdatedAt: nowIso, imageBrief: undefined, updatedAt: nowIso } : item) });
       setNotice("已更新现场描述。");
     } catch (error) {
       setNotice("整理现场描述失败：" + (error instanceof Error ? error.message : "未知错误"));
@@ -2498,12 +2500,15 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         next = appendLifeTimelineEntry(next, { category: "action", title: character.name + "的行动", details: actionText, actorId: character.id, actorName: character.name, locationName: scene.locationName, sceneId: scene.id, sourceId: actionMessage?.id || targetMessage.id });
       }
       next = rebuildSceneDialogueTimeline(next, scene.id, latest.settings.sceneRecordBatchSize ?? 10);
-      if (parsed.sceneDescription.trim() || parsed.imageBrief) next = { ...next, scenes: next.scenes.map(item => item.id === scene.id ? {
-        ...item,
-        ...(parsed.sceneDescription.trim() ? { currentDescription: parsed.sceneDescription.trim() } : {}),
-        ...(parsed.imageBrief ? { imageBrief: { ...parsed.imageBrief, updatedAt: new Date().toISOString() } } : {}),
-        updatedAt: new Date().toISOString(),
-      } : item) };
+      if (parsed.sceneDescription.trim() || parsed.imageBrief) {
+        const nowIso = new Date().toISOString();
+        next = { ...next, scenes: next.scenes.map(item => item.id === scene.id ? {
+          ...item,
+          ...(parsed.sceneDescription.trim() ? { currentDescription: parsed.sceneDescription.trim(), currentDescriptionUpdatedAt: nowIso } : {}),
+          ...(parsed.imageBrief ? { imageBrief: { ...parsed.imageBrief, updatedAt: nowIso } } : {}),
+          updatedAt: nowIso,
+        } : item) };
+      }
       commit(next);
       setNotice("已重新生成。");
     } catch (error) {
@@ -3124,7 +3129,7 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
       const descriptionDue = descriptionTurnCount % descriptionInterval === 0;
       structuredNext = { ...structuredNext, scenes: structuredNext.scenes.map(item => item.id === turnScene.id ? {
         ...item,
-        ...(parsed.sceneDescription.trim() ? { currentDescription: parsed.sceneDescription.trim() } : {}),
+        ...(parsed.sceneDescription.trim() ? { currentDescription: parsed.sceneDescription.trim(), currentDescriptionUpdatedAt: replyAt } : {}),
         ...(parsed.imageBrief ? { imageBrief: { ...parsed.imageBrief, updatedAt: replyAt } } : {}),
         sceneDescriptionTurnCount: descriptionTurnCount,
         updatedAt: replyAt,
@@ -4760,7 +4765,7 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         <div className="mb-1 flex shrink-0 items-center justify-between gap-2 border-b border-stone-200/60 px-1.5 py-1.5 sm:px-2 sm:py-2"><div className="min-w-0 flex-1"><p className="truncate text-base font-semibold text-stone-800">{activeScene ? activeScene.locationName : "还没有正在进行的场景"}</p><p className="truncate text-[11px] text-stone-500">{activeScene ? `${activeScene.participants.length} 位在场 · ${state.locations.find(location => location.id === activeScene.locationId)?.atmosphere || "生活现场"}` : "先从地点列表选择一个地点。"}</p></div><div className="flex shrink-0 items-center gap-2"><button type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); transitionSceneAction(() => { setSceneView(false); setTab("home"); setLocationDossierOpen(false); }); }} className="relative z-[100] isolate pointer-events-auto inline-flex min-h-11 min-w-[112px] touch-manipulation select-none cursor-pointer items-center justify-center gap-1 rounded-xl border border-stone-300 bg-white px-2 py-2 text-xs font-semibold text-stone-700 shadow-sm active:scale-[0.98]"><ArrowLeft size={16} className="pointer-events-none" aria-hidden/><span>返回地点列表</span></button>{activeScene && <button type="button" onClick={(event)=>{event.preventDefault();event.stopPropagation();transitionSceneAction(() => {const now=new Date().toISOString();const wasPaused=activeScene.status==="paused";const returnNarrationId=wasPaused?id("turn"):undefined;let next={...stateRef.current,scenes:stateRef.current.scenes.map(scene=>scene.id===activeScene.id?{...scene,status:(wasPaused?"active":"paused") as "active"|"paused",updatedAt:now}:{...scene,status:scene.status==="active"?"paused" as const:scene.status})};next=appendLifeTimelineEntry(next,{category:"scene",title:(wasPaused?"你回到了":"你暂时离开了")+activeScene.locationName,details:wasPaused?"继续之前的场景，保留原有互动记录。":"场景已暂停；再次点击继续时才在现场添加返回旁白。",actorName:playerName,locationName:activeScene.locationName,sceneId:activeScene.id,sourceId:returnNarrationId});if(wasPaused){const narration:LifeSceneMessage=withLifeSceneVisibility({id:returnNarrationId??id("turn"),sceneId:activeScene.id,speakerType:"player",speakerId:PLAYER_ID,speakerName:"场景旁白",role:"system",action:"你回到了"+activeScene.locationName+"。先前的场景与互动仍在继续。",dialogue:"",createdAt:now},activeScene);next={...next,sceneMessages:[...next.sceneMessages,narration]};}commit(next);setNotice(wasPaused?"已回到原场景；返回记录以旁白形式加入聊天。":"你暂时离开了场景；再次点继续时才会添加返回旁白。")})}} className="relative z-[100] isolate pointer-events-auto inline-flex min-h-11 min-w-[104px] touch-manipulation select-none items-center justify-center gap-1 rounded-xl border border-stone-300 bg-white px-2 py-2 text-xs font-semibold shadow-sm active:scale-[0.98]">{activeScene.status==="active"?<><Pause size={14} className="pointer-events-none" aria-hidden/><span>暂时离开</span></>:<><Play size={14} className="pointer-events-none" aria-hidden/><span>回到场景</span></>}</button>}</div></div>
         <details open={!activeScene} className="mb-1 shrink-0 rounded-xl border border-stone-200/70 bg-white/65"><summary className="cursor-pointer list-none px-3 py-2 text-xs font-medium text-stone-600">场景设置 · {activeScene ? activeScene.locationName : "选择地点并开始互动"}</summary><div className="max-h-[45dvh] overflow-y-auto overscroll-contain touch-pan-y px-3 pb-3 sm:px-4" style={{ WebkitOverflowScrolling: "touch" }}>
           <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
-            {activeScene && <div className="mt-3"><label className="block text-sm font-medium text-stone-700">当前现场描述（用于后续生图）<textarea value={activeScene.currentDescription ?? ""} onChange={event=>{const description=event.target.value;const latest=stateRef.current;const scene=latest.scenes.find(item=>item.id===activeScene.id);if(!scene)return;const next={...latest,scenes:latest.scenes.map(item=>item.id===scene.id?{...item,currentDescription:description,imageBrief:undefined,updatedAt:new Date().toISOString()}:item)};commit(next);}} rows={3} placeholder="AI 根据原始行动与对白整理当前现场；也可以在这里手动修正。" className="mt-1.5 w-full resize-y rounded-xl border border-stone-200 bg-white px-3 py-2.5 text-sm font-normal"/></label><button type="button" disabled={sceneDescriptionBusy || busy} onClick={()=>void summarizeCurrentScene()} className="mt-2 w-full rounded-xl border border-[var(--life-accent)]/40 bg-white px-3 py-2 text-xs font-medium text-[var(--life-accent)] disabled:opacity-50">{sceneDescriptionBusy ? "正在整理现场描述…" : "根据原始记录更新现场描述"}</button></div>}
+            {activeScene && <div className="mt-3"><label className="block text-sm font-medium text-stone-700">当前现场描述（用于后续生图）{activeScene.currentDescriptionUpdatedAt ? <span className="ml-1.5 text-[10px] font-normal text-stone-400">更新于 {new Date(activeScene.currentDescriptionUpdatedAt).toLocaleString("zh-CN", { hour12: false })}</span> : null}<textarea value={activeScene.currentDescription ?? ""} onChange={event=>{const description=event.target.value;const latest=stateRef.current;const scene=latest.scenes.find(item=>item.id===activeScene.id);if(!scene)return;const nowIso=new Date().toISOString();const next={...latest,scenes:latest.scenes.map(item=>item.id===scene.id?{...item,currentDescription:description,currentDescriptionUpdatedAt:nowIso,imageBrief:undefined,updatedAt:nowIso}:item)};commit(next);}} rows={3} placeholder="AI 根据原始行动与对白整理当前现场；也可以在这里手动修正。" className="mt-1.5 w-full resize-y rounded-xl border border-stone-200 bg-white px-3 py-2.5 text-sm font-normal"/></label><button type="button" disabled={sceneDescriptionBusy || busy} onClick={()=>void summarizeCurrentScene()} className="mt-2 w-full rounded-xl border border-[var(--life-accent)]/40 bg-white px-3 py-2 text-xs font-medium text-[var(--life-accent)] disabled:opacity-50">{sceneDescriptionBusy ? "正在整理现场描述…" : "根据原始记录更新现场描述"}</button></div>}
            <label className="block text-sm font-medium">当前地点
               {/* 地点多了以后原生下拉没法用：改成按钮打开可搜索的「前往地点」弹层。
                   弹层里点选地点会直接带着勾选的同行角色进入现场。 */}
