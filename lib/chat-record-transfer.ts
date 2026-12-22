@@ -7,6 +7,12 @@ import {
 } from "./chat-storage";
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "./chat-asset-storage";
 import { isMediaStoreRef, loadMediaBlob, storeMediaBlob } from "./media-cache-storage";
+import {
+  loadChatOfflineTurns,
+  saveChatOfflineTurns,
+  type ChatOfflineSceneImage,
+  type ChatOfflineTurn,
+} from "./chat-offline-storage";
 
 type EmbeddedMedia = {
   kind: "media-store" | "image-asset";
@@ -15,7 +21,7 @@ type EmbeddedMedia = {
 
 type ChatRecordFile = {
   type: "float-chat-records";
-  version: 1;
+  version: 1 | 2;
   exportedAt: string;
   session: {
     id: string;
@@ -25,6 +31,9 @@ type ChatRecordFile = {
   };
   messages: ChatMessage[];
   media: Record<string, EmbeddedMedia>;
+  /** v2：线下聊天记录及其独立场景图媒体。 */
+  offlineTurns?: ChatOfflineTurn[];
+  offlineMedia?: Record<string, EmbeddedMedia>;
 };
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -101,9 +110,20 @@ export async function createChatRecordExport(session: ChatSession, name: string)
       if (dataUrl) media[candidate.ref] = { kind: candidate.kind, dataUrl };
     }
   }
+  const offlineRawTurns = loadChatOfflineTurns(session.id);
+  const offlineTurns = offlineRawTurns.map((turn) => JSON.parse(JSON.stringify(turn)) as ChatOfflineTurn);
+  const offlineMedia: Record<string, EmbeddedMedia> = {};
+  for (const turn of offlineRawTurns) {
+    for (const image of turn.images || []) {
+      if (!image.mediaRef || !isMediaStoreRef(image.mediaRef) || offlineMedia[image.mediaRef]) continue;
+      const stored = await loadMediaBlob(image.mediaRef).catch(() => null);
+      if (stored) offlineMedia[image.mediaRef] = { kind: "media-store", dataUrl: await blobToDataUrl(stored.blob) };
+    }
+  }
+  const offlineTurnsWithImages = offlineTurns;
   const payload: ChatRecordFile = {
     type: "float-chat-records",
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     session: {
       id: session.id,
@@ -113,6 +133,8 @@ export async function createChatRecordExport(session: ChatSession, name: string)
     },
     messages,
     media,
+    offlineTurns: offlineTurnsWithImages,
+    offlineMedia,
   };
   return new Blob([JSON.stringify(payload)], { type: "application/json" });
 }
@@ -120,17 +142,26 @@ export async function createChatRecordExport(session: ChatSession, name: string)
 export async function importChatRecordFile(
   file: File,
   targetSession: ChatSession,
-): Promise<{ inserted: number; skipped: number; mediaRestored: number }> {
+): Promise<{ inserted: number; skipped: number; mediaRestored: number; offlineInserted: number; offlineSkipped: number }> {
   const parsed = JSON.parse(await file.text()) as Partial<ChatRecordFile>;
-  if (parsed.type !== "float-chat-records" || parsed.version !== 1 || !Array.isArray(parsed.messages)) {
+  if (
+    parsed.type !== "float-chat-records"
+    || (parsed.version !== 1 && parsed.version !== 2)
+    || !Array.isArray(parsed.messages)
+  ) {
     throw new Error("不是有效的 Float 聊天记录文件");
   }
   if (parsed.messages.length > 100_000) throw new Error("聊天记录超过 100000 条，请拆分后再导入");
 
   const mediaReplacements = new Map<string, string>();
   let mediaRestored = 0;
-  for (const [oldRef, entry] of Object.entries(parsed.media || {})) {
+  const mediaEntries = [
+    ...Object.entries(parsed.media || {}),
+    ...Object.entries(parsed.offlineMedia || {}),
+  ];
+  for (const [oldRef, entry] of mediaEntries) {
     if (!entry || typeof entry !== "object" || typeof entry.dataUrl !== "string") continue;
+    if (mediaReplacements.has(oldRef)) continue;
     const blob = dataUrlToBlob(entry.dataUrl);
     if (!blob) continue;
     const nextRef = entry.kind === "image-asset"
@@ -183,9 +214,60 @@ export async function importChatRecordFile(
       error instanceof Error ? error.message : String(error)
     }`);
   }
+  let offlineInserted = 0;
+  let offlineSkipped = 0;
+  if (Array.isArray(parsed.offlineTurns) && parsed.offlineTurns.length > 0) {
+    const existing = loadChatOfflineTurns(targetSession.id);
+    const existingIds = new Set(existing.map((turn) => turn.id));
+    const preparedOffline: ChatOfflineTurn[] = [];
+    for (const sourceTurn of parsed.offlineTurns) {
+      if (
+        !sourceTurn
+        || typeof sourceTurn !== "object"
+        || typeof sourceTurn.id !== "string"
+        || typeof sourceTurn.sessionId !== "string"
+        || typeof sourceTurn.userContent !== "string"
+        || typeof sourceTurn.assistantContent !== "string"
+        || typeof sourceTurn.createdAt !== "string"
+      ) {
+        offlineSkipped += 1;
+        continue;
+      }
+      const replaced = replaceDeep(sourceTurn, mediaReplacements) as ChatOfflineTurn;
+      const nextTurnId = sourceSessionId === targetSession.id
+        ? replaced.id
+        : `import_${targetSession.id}_${replaced.id}`;
+      if (existingIds.has(nextTurnId)) {
+        offlineSkipped += 1;
+        continue;
+      }
+      existingIds.add(nextTurnId);
+      const nextImages: ChatOfflineSceneImage[] | undefined = Array.isArray(replaced.images)
+        ? replaced.images
+            .filter((image): image is ChatOfflineSceneImage =>
+              Boolean(image) && typeof image.id === "string" && typeof image.mediaRef === "string" && typeof image.createdAt === "string")
+            .map((image) => ({ ...image, prompt: typeof image.prompt === "string" ? image.prompt : "" }))
+        : undefined;
+      preparedOffline.push({
+        ...replaced,
+        id: nextTurnId,
+        sessionId: targetSession.id,
+        summary: typeof replaced.summary === "string" ? replaced.summary : "",
+        summaryTag: typeof replaced.summaryTag === "string" && replaced.summaryTag.trim() ? replaced.summaryTag.trim() : "summary",
+        ...(nextImages ? { images: nextImages } : {}),
+      });
+    }
+    if (preparedOffline.length > 0) {
+      saveChatOfflineTurns(targetSession.id, [...existing, ...preparedOffline]);
+      offlineInserted = preparedOffline.length;
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-offline-turns-updated", { detail: { sessionId: targetSession.id } }));
+      }
+    }
+  }
   if (inserted > 0 && typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: targetSession.id } }));
     window.dispatchEvent(new CustomEvent(CHAT_MESSAGE_PUSHED_EVENT, { detail: { imported: true, sessionId: targetSession.id } }));
   }
-  return { inserted, skipped, mediaRestored };
+  return { inserted, skipped, mediaRestored, offlineInserted, offlineSkipped };
 }

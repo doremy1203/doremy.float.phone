@@ -15,6 +15,7 @@ import {
     getChatMessagePreview,
     pushChatMessage,
     removeChatContact,
+    resolveSessionCharacterId,
     normalizeVisionImagePromptLimit,
     MAX_VISION_IMAGE_PROMPT_LIMIT,
     loadChatAppSettings,
@@ -36,7 +37,7 @@ import {
     pruneExpiredGroupMutes,
     type GroupAdminAction,
 } from "@/lib/group-admin";
-import { clearChatOfflineTurns } from "@/lib/chat-offline-storage";
+import { clearChatOfflineTurns, loadChatOfflineTurns } from "@/lib/chat-offline-storage";
 import { removeChatSessionCompletely } from "@/lib/chat-session-remove";
 import { triggerDeleteFriendReaction } from "@/lib/friend-request-engine";
 import { loadCharacters, saveCharacters } from "@/lib/character-storage";
@@ -430,6 +431,7 @@ export function ChatSettingsPanel({
     const [visionLimitUsesGlobal, setVisionLimitUsesGlobal] = useState(session.visionImagePromptLimitUsesGlobal !== false);
     const [bilingualTranslationEnabled, setBilingualTranslationEnabled] = useState(session.bilingualTranslationEnabled !== false);
     const [offlineSummaryRetry, setOfflineSummaryRetry] = useState(session.offlineSummaryRetry !== false);
+    const [offlineHistoryMode, setOfflineHistoryMode] = useState<"raw" | "summary">(session.offlineHistoryMode === "summary" ? "summary" : "raw");
     const [collapseBilingualTranslation, setCollapseBilingualTranslation] = useState(session.collapseBilingualTranslation !== false);
     const [discardInvalidStickers, setDiscardInvalidStickers] = useState(session.discardInvalidStickers === true);
     // 流式生成：按会话区分（线上/线下），存 ChatSession 字段，默认关
@@ -596,7 +598,11 @@ export function ChatSettingsPanel({
             const blob = await createChatRecordExport(session, characterName);
             const safeName = characterName.replace(/[\\/:*?"<>|]+/g, "-").slice(0, 40) || "聊天";
             await downloadFile(blob, `Float-${safeName}-聊天记录.json`);
-            setChatTransferStatus({ success: true, message: `已导出 ${loadChatMessages(session.id).length} 条消息。` });
+            const offlineCount = loadChatOfflineTurns(session.id).length;
+            setChatTransferStatus({
+                success: true,
+                message: `已导出 ${loadChatMessages(session.id).length} 条线上消息、${offlineCount} 条线下记录（含线下场景图）。`,
+            });
         } catch (error) {
             setChatTransferStatus({ success: false, message: error instanceof Error ? error.message : "导出失败" });
         } finally {
@@ -612,7 +618,7 @@ export function ChatSettingsPanel({
             const result = await importChatRecordFile(file, session);
             setChatTransferStatus({
                 success: true,
-                message: `已导入 ${result.inserted} 条消息，恢复 ${result.mediaRestored} 个媒体文件${result.skipped ? `，跳过 ${result.skipped} 条重复或无效记录` : ""}。`,
+                message: `已导入 ${result.inserted} 条线上消息${result.offlineInserted ? `、${result.offlineInserted} 条线下记录` : ""}，恢复 ${result.mediaRestored} 个媒体文件${result.skipped + result.offlineSkipped ? `，跳过 ${result.skipped + result.offlineSkipped} 条重复或无效记录` : ""}。`,
             });
         } catch (error) {
             setChatTransferStatus({ success: false, message: error instanceof Error ? error.message : "导入失败" });
@@ -1141,7 +1147,7 @@ export function ChatSettingsPanel({
                         <ChatInfoIcon icon={Download} color={BINDING_ACCENTS.preset} />
                         <div className="menu-label-group">
                             <span className="menu-label">导出聊天记录</span>
-                            <span className="menu-desc">导出当前会话消息及本地媒体</span>
+                            <span className="menu-desc">导出当前会话线上消息、线下记录及本地媒体/场景图</span>
                         </div>
                     </button>
                     <button className="menu-item" onClick={() => chatRecordImportRef.current?.click()} disabled={chatTransferBusy}>
@@ -1480,6 +1486,28 @@ export function ChatSettingsPanel({
                                         updateSession({ offlineSummaryRetry: c });
                                     }}
                                 />
+                            </div>
+                        </div>
+                        <div className="menu-item">
+                            <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">线下历史注入方式</span>
+                                <span className="menu-desc">仅当前会话：原文=完整传之前每轮线下正文（推荐，不被短期记忆预算截断；线上聊天等其他记录仍按短期记忆预算注入）；仅摘要=只注入每轮 summary 并受短期记忆预算限制</span>
+                            </div>
+                            <div className="menu-right">
+                                <select
+                                    className="input"
+                                    aria-label="线下历史注入方式"
+                                    value={offlineHistoryMode}
+                                    onChange={event => {
+                                        const next = event.target.value === "summary" ? "summary" : "raw";
+                                        setOfflineHistoryMode(next);
+                                        updateSession({ offlineHistoryMode: next });
+                                    }}
+                                >
+                                    <option value="raw">原文（默认，完整传）</option>
+                                    <option value="summary">仅摘要</option>
+                                </select>
                             </div>
                         </div>
                         <button className="menu-item" onClick={() => setShowScreenEffects(true)}>
@@ -1908,9 +1936,10 @@ export function ChatSettingsPanel({
                     confirmLabel="删除"
                     cancelLabel="取消"
                     onConfirm={() => {
-                        removeChatContact(session.contactId);
-                        // Fire-and-forget: AI reacts to being deleted
-                        triggerDeleteFriendReaction(session.contactId).catch(() => {});
+                        const characterId = resolveSessionCharacterId(session) || session.contactId;
+                        removeChatContact(characterId);
+                        // Fire-and-forget: AI reacts to being deleted with a persistent friend-request thread
+                        triggerDeleteFriendReaction(characterId).catch(() => {});
                         setShowConfirmDelete(false);
                         onDeleteFriend?.();
                     }}

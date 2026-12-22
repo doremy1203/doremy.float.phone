@@ -4,6 +4,7 @@ import { getCurrentAccount } from "@/lib/server/account-auth";
 import { decryptPushJobPayload, type EncryptedPayload } from "@/lib/server/push-job-crypto";
 import { broadcastShellNotify } from "@/lib/server/push-service";
 import { encodeSupabaseFilter, getSupabaseServerConfig, supabaseRestFetch } from "@/lib/server/supabase-rest";
+import { isSelfHostedModeEnabled } from "@/lib/self-hosting";
 
 /**
  * 离线推送全链路自检。
@@ -51,16 +52,16 @@ export async function GET(request: Request) {
   }
   steps.push({ key: "site", label: "站点 Supabase 配置", status: "ok", detail: `已配置：${supabase.url}` });
 
-  // NEXT_PUBLIC_SELF_HOSTED_MODE 是构建期注入，服务端读到的就是打包时的值。
-  const selfHosted = process.env.NEXT_PUBLIC_SELF_HOSTED_MODE === "true";
+  // 单机模式默认开启；NEXT_PUBLIC_SELF_HOSTED_MODE 是构建期注入，服务端读到的就是打包时的值。
+  const selfHosted = isSelfHostedModeEnabled();
   steps.push({
     key: "mode",
     label: "单机模式开关",
     status: selfHosted ? "ok" : "fail",
     detail: selfHosted
-      ? "NEXT_PUBLIC_SELF_HOSTED_MODE=true，离线任务接口已开放。"
-      : "/api/push/jobs 与 /api/push/outbox 会直接返回 503，任务永远建不起来。",
-    hint: selfHosted ? undefined : "设为 true 后必须重新部署（该变量是构建期注入，改完不部署不生效）。",
+      ? "单机模式已开启（默认，或 NEXT_PUBLIC_SELF_HOSTED_MODE=true），离线任务接口已开放。"
+      : "NEXT_PUBLIC_SELF_HOSTED_MODE 被显式设为 false，/api/push/jobs 与 /api/push/outbox 会直接返回 503，任务永远建不起来。",
+    hint: selfHosted ? undefined : "删掉这个变量或改成 true 后必须重新部署（该变量是构建期注入，改完不部署不生效）。",
   });
 
   // ── ② 账号身份 ──

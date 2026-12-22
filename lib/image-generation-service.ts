@@ -4,6 +4,7 @@ import { applyImageGenerationBinding, getActiveImageGenerationBindingId } from "
 import JSZip from "jszip";
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { loadCharacters } from "./character-storage";
+import { ensureImageOutfitsReady, getOutfitForImage } from "./wardrobe/character-outfits";
 import { storeMediaBlob } from "./media-cache-storage";
 import { throwIfAborted } from "./abort-utils";
 import {
@@ -99,7 +100,13 @@ function loadDataUrlImage(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
-type ReferenceSource = { label: string; dataUrl: string; crop?: { x: number; y: number; size: number } };
+type ReferenceSource = {
+  label: string;
+  dataUrl: string;
+  crop?: { x: number; y: number; size: number };
+  /** 这张参考图的人服装按文字里的今日着装画（只参考脸和画风）。 */
+  clothingByText?: boolean;
+};
 
 /**
  * 兼容“只接受一张参考图”的 OpenAI 兼容服务：把本次出镜人物拼成一张带编号的
@@ -822,13 +829,19 @@ function firstUsableOpenAiBindingId(settings: ImageGenerationSettings): string |
   return preset ? `openai:${preset.id}` : undefined;
 }
 
-async function generateImageFromConfiguredApiInternal(params: {
+export type ImageGenerationParams = {
   description: string;
   characterId?: string;
   /** 画面中实际出镜的角色 ID；多角色图片会逐个附加身份参考，而不是拼成固定合照。 */
   characterIds?: string[];
   /** 本次场景的明确出镜人员 ID；用户本人使用保留 ID "__user__"。 */
   participantIds?: string[];
+  /** 出镜名单已经让用户逐个确认过（生活生图的生成前预览）：严格按 participantIds，
+   *  不再把描述里出现的其他角色名自动加进来，也不因为描述里提到“我”就画用户本人。 */
+  strictParticipants?: boolean;
+  /** "auto"（默认）给出镜的人套上互动衣橱里的今日着装；"off" 完全不套
+   *  （衣橱自己的试穿图 / OOTD 图画的就是指定搭配，不能再叠一层）。 */
+  outfitMode?: "auto" | "off";
   /** 兼容旧调用方；新调用方应使用 participantIds。 */
   includeUserAppearance?: boolean;
   /** 内容所属 APP；用于按“角色 > APP > 全局”解析生图方案。 */
@@ -840,7 +853,11 @@ async function generateImageFromConfiguredApiInternal(params: {
   /** 调用方会自己持久化图片时设为 false，避免媒体缓存里多出一份无引用副本。 */
   storeInMediaCache?: boolean;
   signal?: AbortSignal;
-}): Promise<ImageGenerationResult | null> {
+};
+
+/** 本次调用实际使用的生图方案：先按「角色 > APP > 全局」绑定解析，绑定发不出去时兜底。
+ *  真实调用和生成前预览共用，保证用户看到的和实际发出去的是同一套方案。 */
+function resolveImageSettingsForCall(params: ImageGenerationParams): ImageGenerationSettings {
   const storedSettings = params.settings ?? loadImageGenerationSettings();
   // 显式传入 settings 的配置测试/工具调用保持原样；正常业务调用才读取绑定。
   let settings = params.settings
@@ -857,14 +874,16 @@ async function generateImageFromConfiguredApiInternal(params: {
       ? active
       : applyImageGenerationBinding(storedSettings, firstUsableOpenAiBindingId(storedSettings));
   }
-  if (!settings.enabled) return null;
+  return settings;
+}
 
-  const description = params.description.trim();
-  if (!description) return null;
-
+/** 把一次生图请求归一化成一份明确的出镜名单，并写出随描述一起发送的身份锚点文字。
+ *  真实调用和生成前预览共用。 */
+function resolveImageParticipants(params: ImageGenerationParams, description: string, settings: ImageGenerationSettings) {
   const allCharacters = loadCharacters();
   const characterById = new Map(allCharacters.map(character => [character.id, character]));
-  const matchedIds = allCharacters
+  const strictParticipants = Boolean(params.strictParticipants && params.participantIds);
+  const matchedIds = strictParticipants ? [] : allCharacters
     .filter(character => character.id !== params.characterId && Boolean(character.name?.trim()) && description.includes(character.name.trim()))
     .map(character => character.id);
   // 所有生图调用最终都归一化为一份明确的出镜名单。
@@ -876,10 +895,12 @@ async function generateImageFromConfiguredApiInternal(params: {
     ...(params.characterIds ?? []),
     ...matchedIds,
   ])).filter(characterId => characterById.has(characterId)).slice(0, 16);
-  const includeUserByDescription = params.includeUserAppearance ?? descriptionExplicitlyIncludesPlayer(description);
+  const includeUserByDescription = strictParticipants
+    ? false
+    : (params.includeUserAppearance ?? descriptionExplicitlyIncludesPlayer(description));
   const resolvedParticipantIds = Array.from(new Set([
     ...(explicitParticipantIds ?? inferredCharacterIds),
-    ...(explicitParticipantIds ? [...(params.characterIds ?? []), ...matchedIds] : []),
+    ...(explicitParticipantIds && !strictParticipants ? [...(params.characterIds ?? []), ...matchedIds] : []),
     ...(includeUserByDescription ? ["__user__"] : []),
   ])).filter(id => id === "__user__" || characterById.has(id)).slice(0, 16);
   const involvedCharacterIds = resolvedParticipantIds.filter(id => id !== "__user__" && characterById.has(id)).slice(0, 16);
@@ -904,7 +925,58 @@ async function generateImageFromConfiguredApiInternal(params: {
   const participantNamingLine = resolvedParticipantIds.length > 1
     ? `【出镜人物】${participantNames.join("、")}。画面里提到每个人时必须使用以上准确名字；不要用“女人/男人/男孩/女孩/孩子/对方/她/他”等泛称代替人物身份。`
     : "";
-  const identityPrompt = [participantNamingLine, ...characterIdentityPrompt, userAppearancePrompt].filter(Boolean).join("\n");
+  // 今日着装：互动衣橱为角色排好的、或角色自己换好的今天这一身。画面里明确写了睡衣、泳装这类
+  // 特殊穿着时不套；调用方也可以用 outfitMode:"off" 明确关掉。
+  const outfitMode = params.outfitMode ?? "auto";
+  const outfitByCharacterId = new Map<string, string>();
+  if (outfitMode !== "off") {
+    for (const characterId of involvedCharacterIds) {
+      const outfit = getOutfitForImage(characterId, description);
+      if (outfit) outfitByCharacterId.set(characterId, outfit);
+    }
+  }
+  const userOutfit = outfitMode !== "off" && includeUserAppearance ? getOutfitForImage("__user__", description) : "";
+  const outfitLines = [
+    ...involvedCharacterIds.filter(characterId => outfitByCharacterId.has(characterId)).map(characterId =>
+      `${characterById.get(characterId)?.name ?? characterId}今日着装：${outfitByCharacterId.get(characterId) ?? ""}。服装按今日着装来画，不要照搬参考图里的衣服。`),
+    ...(userOutfit ? [`用户本人今日着装：${userOutfit}。服装按今日着装来画，不要照搬参考图里的衣服。`] : []),
+  ];
+  const identityPrompt = [participantNamingLine, ...characterIdentityPrompt, ...outfitLines, userAppearancePrompt].filter(Boolean).join("\n");
+  return { characterById, resolvedParticipantIds, involvedCharacterIds, includeUserAppearance, identityPrompt, outfitByCharacterId, userOutfit };
+}
+
+/** 「身份参考图对应关系」提示词段落；预览用同样的文字描述会附带的参考图。
+ *  clothingByText[i] 为 true 表示第 i 张参考图的人服装按文字里的今日着装画，只参考脸和画风。 */
+function buildReferenceMapPrompt(referenceLabels: string[], collageLegend: string, clothingByText: boolean[] = []): string {
+  if (!referenceLabels.length) return "";
+  const anyClothingByText = clothingByText.some(Boolean);
+  return [
+    "【身份参考图对应关系】",
+    ...(collageLegend
+      ? [`参考图1是多人身份参考拼图，编号对应：${collageLegend}。只按编号参考对应人物的脸与画风${anyClothingByText ? "；服装按文字里的今日着装来画，不要照搬参考图里的衣服" : ""}，不要互换、复制或融合不同角色的身份。`]
+      : referenceLabels.map((label, index) => (clothingByText[index]
+        ? `参考图${index + 1}对应：${label}。脸和画风以这张图为准；服装按文字里的今日着装来画，不要照搬参考图里的衣服；姿势、表情和场景按本次描述。`
+        : `参考图${index + 1}对应：${label}。该人物的形象和画风以这张图为准；姿势、表情和场景按本次描述。`))),
+    "每位出镜人物都必须对应自己的参考图，不要互换、复制或融合不同角色的脸；二次元参考图必须保持二次元画风，不得转成三次元写实。"
+  ].join("\n");
+}
+
+async function generateImageFromConfiguredApiInternal(params: ImageGenerationParams): Promise<ImageGenerationResult | null> {
+  const settings = resolveImageSettingsForCall(params);
+  if (!settings.enabled) return null;
+
+  const description = params.description.trim();
+  if (!description) return null;
+
+  // 出镜角色今天还没有着装时（生活系统一直没打开过），给最多十几秒让后台补生成这一周的穿搭。
+  if ((params.outfitMode ?? "auto") !== "off") {
+    const outfitCandidateIds = [params.characterId, ...(params.characterIds ?? []), ...(params.participantIds ?? [])]
+      .filter((id): id is string => Boolean(id));
+    if (outfitCandidateIds.length) await ensureImageOutfitsReady(outfitCandidateIds);
+  }
+
+  const { characterById, involvedCharacterIds, includeUserAppearance, identityPrompt, outfitByCharacterId, userOutfit } =
+    resolveImageParticipants(params, description, settings);
 
   // NovelAI 当前生成接口不接收多张身份参考图。仍传入每位出镜角色的文字身份锚点，
   // 不把多张脸图混成一张参考图，避免模型将多位角色的身份融合。
@@ -969,6 +1041,7 @@ async function generateImageFromConfiguredApiInternal(params: {
         label: character?.name || "角色",
         dataUrl,
         crop: reference.faceCrop || DEFAULT_IDENTITY_FACE_CROP,
+        clothingByText: outfitByCharacterId.has(characterId),
       });
     }
   };
@@ -995,10 +1068,13 @@ async function generateImageFromConfiguredApiInternal(params: {
       const dataUrl = await getChatImageFromIndexedDB(user.assetId);
       if (dataUrl) referenceSources.splice(suppliedReferenceImageDataUrl ? 1 : 0, 0, {
         label: "用户本人", dataUrl, crop: user.faceCrop || DEFAULT_IDENTITY_FACE_CROP,
+        clothingByText: Boolean(userOutfit),
       });
     }
   }
 
+  // 拼图之前先记下每张参考图的服装是否按文字画（拼成一张后编号会变）。
+  const clothingByText = referenceSources.map(source => source.clothingByText === true);
   let collageLegend = "";
   if (settings.referenceImageMode === "collage" && referenceSources.length > 1) {
     const collage = await buildReferenceCollage(referenceSources);
@@ -1018,15 +1094,7 @@ async function generateImageFromConfiguredApiInternal(params: {
     referenceLabels.push(source.label);
   }
 
-  const referenceMapPrompt = referenceLabels.length
-    ? [
-        "【身份参考图对应关系】",
-        ...(collageLegend
-          ? [`参考图1是多人身份参考拼图，编号对应：${collageLegend}。只按编号参考对应人物的形象与画风，不要互换、复制或融合不同角色的身份。`]
-          : referenceLabels.map((label, index) => `参考图${index + 1}对应：${label}。该人物的形象和画风以这张图为准；姿势、表情和场景按本次描述。`)),
-        "每位出镜人物都必须对应自己的参考图，不要互换、复制或融合不同角色的脸；二次元参考图必须保持二次元画风，不得转成三次元写实。"
-      ].join("\n")
-    : "";
+  const referenceMapPrompt = buildReferenceMapPrompt(referenceLabels, collageLegend, clothingByText);
   const prompt = mergePrompt(
     mergePrompt(description, [identityPrompt, referenceMapPrompt].filter(Boolean).join("\n")),
     openaiSettings.extraPrompt,
@@ -1149,6 +1217,79 @@ export async function generateImageFromConfiguredApi(params: Parameters<typeof g
     });
     throw error;
   }
+}
+
+export type ImageGenerationPreview = {
+  /** 实际会发给生图模型的完整提示词。 */
+  prompt: string;
+  /** 实际出镜名单；"__user__" 表示用户本人。 */
+  participantIds: string[];
+  participantNames: string[];
+  /** 会附带身份参考图的人；没配置参考图的人不会出现（NovelAI 不支持参考图，恒为空）。 */
+  referenceLabels: string[];
+  provider: string;
+  model: string;
+};
+
+/**
+ * 生成前预览：用和真实调用完全相同的规则算出出镜名单、身份参考图对应关系和最终提示词，
+ * 供「生成前确认」弹窗展示。不发请求；参考图能否读取成功要等实际调用才知道。
+ */
+export function previewImageGeneration(params: ImageGenerationParams): ImageGenerationPreview | null {
+  const settings = resolveImageSettingsForCall(params);
+  if (!settings.enabled) return null;
+  const description = params.description.trim();
+  if (!description) return null;
+  const { characterById, resolvedParticipantIds, involvedCharacterIds, includeUserAppearance, identityPrompt, outfitByCharacterId, userOutfit } =
+    resolveImageParticipants(params, description, settings);
+  const participantNames = resolvedParticipantIds.map(id => id === "__user__" ? "用户本人" : (characterById.get(id)?.name || id));
+  const hasReference = (characterId: string) => Boolean(settings.characterReferences?.[characterId]?.assetId);
+  const referenceLabels: string[] = [];
+  const clothingByText: boolean[] = [];
+
+  if (settings.provider === "novelai") {
+    const presets = settings.novelai?.presets && settings.novelai.presets.length > 0
+      ? settings.novelai.presets
+      : [DEFAULT_NOVELAI_PRESET];
+    const activePreset = presets.find(p => p.id === settings.novelai?.activePresetId) || presets[0];
+    return {
+      prompt: [activePreset.positivePrompt?.trim(), identityPrompt, description].filter(Boolean).join(", "),
+      participantIds: resolvedParticipantIds,
+      participantNames,
+      referenceLabels,
+      provider: "novelai",
+      model: activePreset.model,
+    };
+  }
+
+  const openaiPreset = settings.openaiPresets?.find(preset => preset.id === settings.activeOpenAiPresetId)
+    || settings.openaiPresets?.[0];
+  const openaiSettings = openaiPreset ? { ...settings, ...openaiPreset } : settings;
+  const referenceCharacterIds = settings.referenceImageMode === "current" && involvedCharacterIds.length <= 1
+    ? involvedCharacterIds.slice(0, 1)
+    : involvedCharacterIds;
+  for (const characterId of referenceCharacterIds.filter(hasReference)) {
+    referenceLabels.push(characterById.get(characterId)?.name || "角色");
+    clothingByText.push(outfitByCharacterId.has(characterId));
+  }
+  if (includeUserAppearance && hasReference("__user__")) {
+    referenceLabels.splice(0, 0, "用户本人");
+    clothingByText.splice(0, 0, Boolean(userOutfit));
+  }
+  const collageLegend = settings.referenceImageMode === "collage" && referenceLabels.length > 1
+    ? referenceLabels.map((label, index) => `${index + 1}=${label}`).join("、")
+    : "";
+  return {
+    prompt: mergePrompt(
+      mergePrompt(description, [identityPrompt, buildReferenceMapPrompt(referenceLabels, collageLegend, clothingByText)].filter(Boolean).join("\n")),
+      openaiSettings.extraPrompt,
+    ),
+    participantIds: resolvedParticipantIds,
+    participantNames,
+    referenceLabels,
+    provider: "openai",
+    model: openaiSettings.model,
+  };
 }
 
 export function generatedImageFilename(description: string, mimeType = "image/png"): string {

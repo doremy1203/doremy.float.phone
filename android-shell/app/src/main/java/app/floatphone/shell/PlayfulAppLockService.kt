@@ -51,6 +51,8 @@ class PlayfulAppLockService : Service() {
                 val minutes = (intent.getIntExtra("minutes", 1)).coerceIn(1, 5)
                 prefs.edit().putLong("passUntil", System.currentTimeMillis() + minutes * 60_000L).apply()
                 PlayfulLockActivity.dismissCurrent()
+                // 通行证对专注看守锁同样有效：正盖着的专注拦截页也一并撤掉。
+                BlockingActivity.dismissCurrent()
                 if (!polling && (prefs.getString("target", "") ?: "").isNotBlank()) {
                     polling = true
                     startForegroundInternal()
@@ -561,6 +563,19 @@ class PlayfulAppLockService : Service() {
                     .putExtra("minutes", bounded),
             )
             return JSONObject().put("ok", true).put("minutes", bounded)
+        }
+
+        /**
+         * 角色锁的临时通行证此刻是否正在放行 pkg。专注看守锁拦截前先问这一句：
+         * 一张通行证两把锁都认，到期后自动恢复为 false。
+         */
+        fun temporaryPassCovers(context: Context, pkg: String): Boolean {
+            if (pkg.isBlank()) return false
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val passUntil = prefs.getLong("passUntil", 0L)
+            if (!prefs.getBoolean("running", false) || passUntil <= System.currentTimeMillis()) return false
+            if (pkg == prefs.getString("target", "")) return true
+            return pkg in parseTargets(prefs.getString("targets", "[]") ?: "[]")
         }
 
         fun status(context: Context): JSONObject {

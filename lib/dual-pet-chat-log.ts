@@ -138,8 +138,8 @@ export function petRecordText(event: PetRecordEvent, count: number, replies: str
         case "decline": return `${userName}在桌面说「再等等」，还没消气。`;
         case "angry": return first ? `${userName}在桌面冲你板起了脸，你道歉道：「${first}」` : `${userName}在桌面冲你板起了脸，你低头道了歉。`;
         case "comfort": return first ? `${userName}在桌面露出难过的样子，你安慰道：「${first}」` : `${userName}在桌面露出难过的样子，你安慰了 TA。`;
-        case "auto.hug": return `你刚刚主动抱了抱${userName}。`;
-        case "auto.kiss": return `你刚刚主动亲了亲${userName}。`;
+        case "auto.hug": return count > 1 ? `你刚刚连着抱了${userName} ${count} 下。` : `你刚刚主动抱了抱${userName}。`;
+        case "auto.kiss": return count > 1 ? `你刚刚连着亲了${userName} ${count} 口。` : `你刚刚主动亲了亲${userName}。`;
         case "auto.hand": return `你刚刚主动牵起了${userName}的手。`;
         case "auto.release": return `你刚刚主动松开了${userName}的手。`;
     }
@@ -224,6 +224,8 @@ export type PetToolRequest = {
     characterId: string;
     /** What the role pet says while doing it; empty picks a line from the library. */
     line?: string;
+    /** 连击次数（1-20，默认 1）：kiss / hug 连续做 count 次。 */
+    count?: number;
 };
 export type PetToolStatus = {
     enabled: boolean;
@@ -235,7 +237,7 @@ export type PetToolStatus = {
     holdingHands: boolean;
 };
 export type PetToolResult =
-    | { ok: true; status: PetToolStatus; said?: string }
+    | { ok: true; status: PetToolStatus; said?: string; count?: number }
     | { ok: false; reason: string; status: PetToolStatus };
 
 export const PET_TOOL_ACTION_EVENT = "floatphone-dual-pet-tool-action";

@@ -40,7 +40,7 @@ export async function runCoreMemoryPipeline(
     characterName: string,
     options?: { force?: boolean; additionalSummary?: { content: string; createdAt: string; sourceApp: MemoryEntry["sourceApp"]; sourceSessionIds: string[] } },
 ): Promise<{ success: boolean; error?: string; rebuiltCount?: number }> {
-    const config = loadMemoryConfig();
+    const config = loadMemoryConfig(characterId);
     const storedLongTermEntries = await loadMemoryEntriesByType(characterId, "long_term");
     const storySessionsById = new Map(loadStorySessions().map((session) => [session.id, session]));
     // 长期记忆可能汇总多个来源；若一条摘要包含明确禁止写入核心记忆的分线，
@@ -166,7 +166,7 @@ export async function maybeRunCoreMemoryPipeline(
     characterId: string,
     characterName: string,
 ): Promise<void> {
-    const config = loadMemoryConfig();
+    const config = loadMemoryConfig(characterId);
     if (!config.autoBuildCoreEnabled) return;
 
     const counter = getCoreMemoryCounter(characterId);

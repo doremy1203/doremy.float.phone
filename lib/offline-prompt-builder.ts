@@ -7,7 +7,11 @@
 import type { ChatSession, ChatMessage } from "./chat-storage";
 import type { ChatOfflineTurn } from "./chat-offline-storage";
 
-export function formatOfflineTurnXml(turn: ChatOfflineTurn): string {
+export function formatOfflineTurnXml(turn: ChatOfflineTurn, mode: "raw" | "summary" = "raw"): string {
+    if (mode === "summary") {
+        const summary = turn.summary?.trim();
+        if (summary) return summary;
+    }
     if (turn.rawText?.trim()) return turn.rawText.trim();
     const summaryTag = turn.summaryTag?.trim() || "summary";
     // rawText 缺失（旧数据）时重建完整 XML：思维链（thinkingText）存在则按原标签拼回，
@@ -33,6 +37,7 @@ export function buildOfflinePromptHistory(
     pendingUserContent: string,
 ): ChatMessage[] {
     const history: ChatMessage[] = [];
+    const historyMode: "raw" | "summary" = session.offlineHistoryMode === "summary" ? "summary" : "raw";
     for (const turn of turns) {
         const assistantAt = turn.createdAt;
         const userAtMs = new Date(turn.createdAt).getTime() - 1;
@@ -51,7 +56,7 @@ export function buildOfflinePromptHistory(
             id: `${turn.id}_assistant`,
             sessionId: session.id,
             role: "assistant",
-            content: formatOfflineTurnXml(turn),
+            content: formatOfflineTurnXml(turn, historyMode),
             status: "sent",
             createdAt: assistantAt,
             ...(session.isGroup ? { senderName: session.groupName || "群聊线下" } : {}),

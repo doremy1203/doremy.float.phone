@@ -11,15 +11,16 @@ import {
 import type { ApiConfig, PresetConfig, RegexConfig, WorldBookConfig } from "./settings-types";
 import { assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
 import { previewMessagesForApi, sendLLMRequest, ChatEngineError } from "./chat-engine";
-import { loadMemoryConfig, loadMemoryEntriesByType } from "./memory-storage";
+import { loadMemoryConfig } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { prepareShortTermContext } from "./short-term-assembler";
+import { estimateTokens } from "./token-counter";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
-import { parseStoryResponse } from "./story-parser";
+import { deriveStorySummaryFallback, parseStoryResponse } from "./story-parser";
 import { STORY_PARSER_VERSION } from "./story-parser";
-import { loadStoryMessages, replaceStoryMessages, resolveActiveStorySchemes, loadStorySessionsForOwner, resolveStoryMemorySettings, type StoryCharacterSettings, type StoryMessage, type StoryMemorySettings } from "./story-storage";
+import { loadStoryMessages, replaceStoryMessages, resolveActiveStorySchemes, loadStorySessionsForOwner, resolveStoryMemorySettings, resolveStoryParticipantMemorySettings, type StoryCharacterSettings, type StoryMessage, type StoryMemorySettings } from "./story-storage";
 import type { ChatMessage } from "./chat-storage";
 import { MacroEngine } from "./macro-engine";
 
@@ -246,7 +247,7 @@ export async function generateStoryCompletion(
   return {
     rawText: parsed.rawText,
     renderedText: parsed.renderedText,
-    storySummary: parsed.summaryText,
+    storySummary: parsed.summaryText || deriveStorySummaryFallback(parsed.renderedText),
     regexSignature,
     parserVersion: STORY_PARSER_VERSION,
     promptMessages: llmMessages,
@@ -274,24 +275,51 @@ async function buildStoryPromptMessages(
 
   const userIdentity = resolveUserIdentity(characterId, "story");
   const historyMessages = history.map((message) => toHistoryMessage(message, contextExcludedTags));
-  const memConfig = loadMemoryConfig();
-  const memorySettings = storyMemory?.memorySettings
-    ? { ...resolveStoryMemorySettings(), ...storyMemory.memorySettings }
-    : resolveStoryMemorySettings({ independentStory: storyMemory?.independent });
-  // 分线自己的完整聊天历史始终进入上下文；各开关只控制外部记忆来源。
-  const usePublicShortTerm = memorySettings.readPublicShortTermMemory || memorySettings.readOtherAppsMemory;
+  const memConfig = loadMemoryConfig(characterId);
+  const memorySettings = resolveStoryMemorySettings({
+    memorySettings: storyMemory?.memorySettings,
+    independentStory: storyMemory?.independent,
+  });
+  const historyMode: "raw" | "memory" = settings?.storyHistoryMode === "memory" ? "memory" : "raw";
+  const rawHistoryTokenBudget = Math.max(0, Math.trunc(Number(settings?.storyHistoryTokenBudget) || 0));
+  const limitRawHistory = (messages: ChatMessage[]): ChatMessage[] => {
+    if (rawHistoryTokenBudget <= 0) return messages;
+    let total = 0;
+    const kept: ChatMessage[] = [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const tokens = estimateTokens(messages[i].content) + 4;
+      if (kept.length > 0 && total + tokens > rawHistoryTokenBudget) break;
+      kept.push(messages[i]);
+      total += tokens;
+    }
+    return kept.reverse();
+  };
+  const historyForContext = historyMode === "raw" ? limitRawHistory(historyMessages) : historyMessages;
+  const allParticipantIds = Array.from(new Set([characterId, ...(participantIds || [])]))
+    .filter((id) => loadCharacters().some((item) => item.id === id));
+  const primaryParticipantSettings = resolveStoryParticipantMemorySettings(memorySettings, characterId);
+  const inheritAfterTimestamp = storyMemory?.inheritRecentMemory === false ? storyMemory.startedAt : undefined;
+  const sliceMemoryList = <T,>(list: T[] | null | undefined, limit: number): T[] =>
+    !list ? [] : limit > 0 ? list.slice(-limit) : list;
+  // 分线自己的完整聊天历史始终进入上下文；统一短期时间线（含其他分线和其它 APP）按开关注入，
+  // 但排除当前分线自己的摘要投影，避免和当前原文历史重复。
+  const usePublicShortTerm = primaryParticipantSettings.injectShortTerm || primaryParticipantSettings.injectOtherApps;
   const context = usePublicShortTerm
     ? prepareShortTermContext(characterId, "story", {
       userName: userIdentity?.name ?? "用户",
-      history: historyMessages,
-      afterTimestamp: !storyMemory?.memorySettings && storyMemory?.inheritRecentMemory === false ? storyMemory.startedAt : undefined,
-      includeOtherApps: memorySettings.readOtherAppsMemory,
-      includeStoryPublic: memorySettings.readPublicShortTermMemory,
+      history: historyForContext,
+      afterTimestamp: inheritAfterTimestamp,
+      includeOtherApps: primaryParticipantSettings.injectOtherApps,
+      includeStoryPublic: primaryParticipantSettings.injectShortTerm,
+      timelineEntryLimit: primaryParticipantSettings.shortTermLimit || undefined,
+      excludeStorySessionId: storyMemory?.sessionId,
+      // 完整原文模式：历史不被统一短期预算截断；时间线事件仍按角色短期记忆预算注入。
+      preserveHistory: historyMode === "raw",
     })
     : {
       recentBlocks: [],
-      truncatedHistory: historyMessages,
-      wbActivationContext: historyMessages.slice(-10).map((message) => message.content).join("\n"),
+      truncatedHistory: historyForContext,
+      wbActivationContext: historyForContext.slice(-10).map((message) => message.content).join("\n"),
       unifiedRecentItems: [],
     };
   const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = context;
@@ -299,15 +327,102 @@ async function buildStoryPromptMessages(
   let memories: Awaited<ReturnType<typeof retrieveMemoriesForPrompt>> | null = null;
   let coreMemories: Awaited<ReturnType<typeof retrieveCoreMemoriesForPrompt>> | null = null;
   [memories, coreMemories] = await Promise.all([
-    memorySettings.readLongTermMemory
+    primaryParticipantSettings.injectLongTerm
       ? retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => null)
       : Promise.resolve(null),
-    memorySettings.readCoreMemory
+    primaryParticipantSettings.injectCore
       ? retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => null)
       : Promise.resolve(null),
   ]);
+  const primaryMemories = sliceMemoryList(memories, primaryParticipantSettings.longTermLimit);
+  const primaryCoreMemories = sliceMemoryList(coreMemories, primaryParticipantSettings.coreLimit);
 
-  // 分线间共享必须同时满足“本分线允许读取”与“来源分线允许被读取”，并按 session id 精确授权。
+  // 统一短期时间线已经注入过的事件 / 统一记忆已经注入过的条目，在多人角色块里不重复拼接。
+  const seenEventTexts = new Set<string>();
+  for (const block of recentBlocks) {
+    for (const part of block.content.split("\n\n")) {
+      const key = part.trim();
+      if (key) seenEventTexts.add(key);
+    }
+  }
+  for (const item of unifiedRecentItems) {
+    if (item.kind === "event") seenEventTexts.add(item.text.trim());
+  }
+  const seenMemoryContents = new Set<string>();
+  const rememberMemoryContents = (entries: Array<{ content?: string }> | null) => {
+    if (!entries) return;
+    for (const entry of entries) {
+      const key = typeof entry?.content === "string" ? entry.content.trim() : "";
+      if (key) seenMemoryContents.add(key);
+    }
+  };
+  rememberMemoryContents(primaryMemories);
+  rememberMemoryContents(primaryCoreMemories);
+
+  // 多角色剧情：按用户为每个参与角色配置的开关与条数上限，注入各自统一记忆；重复事件/条目去重。
+  const extraParticipantMemories: string[] = [];
+  for (const participantId of allParticipantIds) {
+    if (participantId === characterId) continue;
+    const participant = loadCharacters().find((item) => item.id === participantId);
+    if (!participant) continue;
+    const participantSettings = resolveStoryParticipantMemorySettings(memorySettings, participantId);
+    const sections: string[] = [];
+    let participantActivation = "";
+    if (participantSettings.injectShortTerm || participantSettings.injectOtherApps) {
+      const participantContext = prepareShortTermContext(participantId, "story", {
+        userName: userIdentity?.name ?? "用户",
+        history: [],
+        afterTimestamp: inheritAfterTimestamp,
+        includeOtherApps: participantSettings.injectOtherApps,
+        includeStoryPublic: participantSettings.injectShortTerm,
+        timelineEntryLimit: participantSettings.shortTermLimit || undefined,
+        excludeStorySessionId: storyMemory?.sessionId,
+      });
+      participantActivation = participantContext.wbActivationContext;
+      const participantBlocks: string[] = [];
+      for (const block of participantContext.recentBlocks) {
+        const uniqueParts = block.content
+          .split("\n\n")
+          .map((part) => part.trim())
+          .filter((part) => {
+            if (!part) return false;
+            if (seenEventTexts.has(part)) return false;
+            seenEventTexts.add(part);
+            return true;
+          });
+        if (uniqueParts.length) participantBlocks.push(`【${block.tag}】\n${uniqueParts.join("\n\n")}`);
+      }
+      if (participantBlocks.length) sections.push(participantBlocks.join("\n\n"));
+    }
+    const participantMemConfig = loadMemoryConfig(participantId);
+    if (participantSettings.injectLongTerm) {
+      const list = sliceMemoryList(
+        await retrieveMemoriesForPrompt(participantId, participantActivation, participantMemConfig).catch(() => null),
+        participantSettings.longTermLimit,
+      ).filter((entry) => {
+        const key = entry.content.trim();
+        if (!key || seenMemoryContents.has(key)) return false;
+        seenMemoryContents.add(key);
+        return true;
+      });
+      if (list.length) sections.push(`长期记忆：\n${formatLongTermMemories(list)}`);
+    }
+    if (participantSettings.injectCore) {
+      const list = sliceMemoryList(
+        await retrieveCoreMemoriesForPrompt(participantId, participantMemConfig).catch(() => null),
+        participantSettings.coreLimit,
+      ).filter((entry) => {
+        const key = entry.content.trim();
+        if (!key || seenMemoryContents.has(key)) return false;
+        seenMemoryContents.add(key);
+        return true;
+      });
+      if (list.length) sections.push(`核心记忆：\n${formatCoreMemories(list)}`);
+    }
+    if (sections.length) extraParticipantMemories.push(`### ${participant.name}\n${sections.join("\n\n")}`);
+  }
+
+  // 记忆统一走短期时间线 / 长期 / 核心系统：只有明确未写入公共短期时间轴的分线，才使用单独的未入轴摘要共享。
   let sharedBranchContext = "";
   if (memorySettings.readOtherBranchMemory && storyMemory?.sessionId && storyMemory.ownerId) {
     const allowedIds = new Set(memorySettings.readableBranchIds || []);
@@ -317,44 +432,15 @@ async function buildStoryPromptMessages(
     for (const sibling of siblingSessions) {
       const siblingSettings = resolveStoryMemorySettings(sibling);
       if (!siblingSettings.allowOtherBranchesRead) continue;
+      if (siblingSettings.writePublicShortTermMemory) continue;
+      if (!siblingSettings.writeBranchMemory || !siblingSettings.sharedMemoryTypes.includes("branch")) continue;
       const label = sibling.branchName || "未命名分线";
-
-      if (siblingSettings.sharedMemoryTypes.includes("branch") && siblingSettings.writeBranchMemory) {
-        const branchSummary = loadStoryMessages(sibling.id)
-          .filter((message) => message.role === "assistant" && Boolean(
-            message.branchMemorySummary !== undefined
-              ? message.branchMemorySummary
-              : sibling.memorySettings?.writeBranchMemory !== false ? message.storySummary : "",
-          ))
-          .slice(-12)
-          .map((message) => (message.branchMemorySummary !== undefined
-            ? message.branchMemorySummary
-            : sibling.memorySettings?.writeBranchMemory !== false ? message.storySummary : "")?.trim())
-          .filter((value): value is string => Boolean(value));
-        if (branchSummary.length) snippets.push(`【分线摘要：${label}】\n${branchSummary.join("\n")}`);
-      }
-
-      if (siblingSettings.sharedMemoryTypes.includes("public_short_term") && siblingSettings.writePublicShortTermMemory) {
-        const publicSummary = loadStoryMessages(sibling.id)
-          .filter((message) => message.role === "assistant" && Boolean(message.storySummary))
-          .slice(-12)
-          .map((message) => message.storySummary?.trim())
-          .filter((value): value is string => Boolean(value));
-        if (publicSummary.length) snippets.push(`【分线公共短期事件：${label}】\n${publicSummary.join("\n")}`);
-      }
-
-      const belongsExclusivelyToSibling = (entry: { metadata?: Record<string, unknown> }) => {
-        const ids = Array.isArray(entry.metadata?.sourceSessionIds) ? entry.metadata?.sourceSessionIds.map(String) : [];
-        return ids.length === 1 && ids[0] === sibling.id;
-      };
-      if (siblingSettings.sharedMemoryTypes.includes("long_term") && siblingSettings.writeLongTermMemory) {
-        const entries = (await loadMemoryEntriesByType(characterId, "long_term")).filter(belongsExclusivelyToSibling);
-        if (entries.length) snippets.push(`【分线长期记忆：${label}】\n${entries.slice(-8).map((entry) => entry.content).join("\n")}`);
-      }
-      if (siblingSettings.sharedMemoryTypes.includes("core") && siblingSettings.writeCoreMemory) {
-        const entries = (await loadMemoryEntriesByType(characterId, "core")).filter(belongsExclusivelyToSibling);
-        if (entries.length) snippets.push(`【分线核心记忆：${label}】\n${entries.slice(-8).map((entry) => entry.content).join("\n")}`);
-      }
+      const branchSummary = loadStoryMessages(sibling.id)
+        .filter((message) => message.role === "assistant")
+        .slice(-12)
+        .map((message) => (message.branchMemorySummary !== undefined ? message.branchMemorySummary : message.storySummary || "").trim())
+        .filter((value): value is string => Boolean(value));
+      if (branchSummary.length) snippets.push(`【未写入公共时间轴的分线摘要：${label}】\n${branchSummary.join("\n")}`);
     }
     sharedBranchContext = snippets.join("\n\n");
   }
@@ -374,8 +460,8 @@ async function buildStoryPromptMessages(
     alwaysInjectHistory: true,
     scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(now)),
     currentSchedule: getCurrentCalendarScheduleForPrompt("character", characterId, now),
-    coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
-    longTermMemories: memories ? formatLongTermMemories(memories) : "",
+    coreMemories: primaryCoreMemories.length ? formatCoreMemories(primaryCoreMemories) : "",
+    longTermMemories: primaryMemories.length ? formatLongTermMemories(primaryMemories) : "",
     worldBookActivationContext: wbActivationContext,
     recentBlocks,
     unifiedRecentItems,
@@ -394,10 +480,20 @@ async function buildStoryPromptMessages(
       content: `# 多人见面剧情\n当前场景共有以下角色：\n${roster}\n请让每个角色保持各自人设、称呼和行动逻辑，按场景自然分配对白与反应；不要把多人合并成同一个说话者，也不要代替用户决定行动。`,
     });
   }
+  if (extraParticipantMemories.length > 0) {
+    messages.push({
+      role: "system",
+      content: `# 多人剧情角色记忆（按用户设置注入）\n以下按用户为各参与角色单独选择的内容与条数注入；只在相关时自然带入，不要逐条复述，也不要把一个角色的记忆当成另一个角色的亲历：\n\n${extraParticipantMemories.join("\n\n")}`,
+    });
+  }
   if (sharedBranchContext.trim()) {
     messages.push({ role: "system", content: `# 获准读取的其他剧情分线记忆\n以下仅为用户明确选择且对方允许共享的分线摘要；不得把它们当作当前分线已经亲历的事实：\n${sharedBranchContext}` });
   }
-  if (!memorySettings.readCoreMemory && !memorySettings.readLongTermMemory && !memorySettings.readPublicShortTermMemory && !sharedBranchContext) {
+  const anyParticipantMemoryEnabled = allParticipantIds.some((id) => {
+    const settings = resolveStoryParticipantMemorySettings(memorySettings, id);
+    return settings.injectCore || settings.injectLongTerm || settings.injectShortTerm || settings.injectOtherApps;
+  });
+  if (!anyParticipantMemoryEnabled && !sharedBranchContext) {
     messages.push({ role: "system", content: "# 分线记忆隔离\n本分线不读取角色公共核心、长期或短期记忆；只根据角色设定与本分线自身聊天历史继续。" });
   }
   if (settingsPrompt) messages.push({ role: "system", content: settingsPrompt });
@@ -411,15 +507,28 @@ async function buildStoryPromptMessages(
 export async function previewStoryPromptPayload(
   characterId: string,
   history: StoryMessage[],
-  options?: { sessionContextExcludedTags?: string },
+  options?: Pick<StoryGenerationOptions, "sessionFoldTags" | "sessionContextExcludedTags" | "settings" | "floatingChatContext" | "participantIds" | "storyMemory">,
 ): Promise<StoryPreviewResult> {
   const character = loadCharacters().find((item) => item.id === characterId);
   if (!character) {
     throw new ChatEngineError(`Character not found: ${characterId}`);
   }
-  const { apiConfig, preset, regexes, worldBooks } = resolveStoryConfigs(characterId);
+  const { apiConfig, preset: resolvedPreset, regexes, worldBooks } = resolveStoryConfigs(characterId);
+  const preset = selectStoryPresetPrompts(resolvedPreset, options?.settings?.enabledPresetPromptIds);
+  const effectiveFoldTags = options?.sessionFoldTags?.trim() || DEFAULT_STORY_FOLD_TAGS;
   const effectiveContextExcludedTags = options?.sessionContextExcludedTags?.trim() || DEFAULT_STORY_CONTEXT_EXCLUDED_TAGS;
-  const llmMessages = await buildStoryPromptMessages(characterId, history, preset, regexes, worldBooks, effectiveContextExcludedTags);
+  const llmMessages = await buildStoryPromptMessages(
+    characterId,
+    history,
+    preset,
+    regexes,
+    worldBooks,
+    effectiveContextExcludedTags,
+    options?.settings,
+    options?.floatingChatContext,
+    options?.participantIds,
+    options?.storyMemory,
+  );
   return {
     messages: previewMessagesForApi(apiConfig, preset, llmMessages),
     characterName: character.name,
@@ -455,7 +564,7 @@ export function rebuildStorySessionRenderCache(characterId: string, sessionId: s
     return {
       ...message,
       renderedContent: parsed.renderedText,
-      storySummary: parsed.summaryText || message.storySummary,
+      storySummary: parsed.summaryText || message.storySummary || deriveStorySummaryFallback(parsed.renderedText),
       regexSignature,
       parserVersion,
     };

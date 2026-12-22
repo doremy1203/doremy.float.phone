@@ -2,13 +2,25 @@ import type { RegexConfig } from "./settings-types";
 import { applyAllOutputRegex, applyAllReasoningRegex } from "./llm-prompt-assembler";
 import type { MacroEngine } from "./macro-engine";
 
-export const STORY_PARSER_VERSION = 8;
+export const STORY_PARSER_VERSION = 9;
 
 export type ParsedStoryResponse = {
   rawText: string;
   renderedText: string;
   summaryText: string;
 };
+
+/** 模型漏写摘要标签时的兜底：把本轮正文压缩成短摘要，避免剧情事件完全丢失。 */
+export function deriveStorySummaryFallback(renderedText: string, maxLen = 260): string {
+  const plain = renderedText
+    .replace(/<!--\/?RHR-FOLD:[^>]*-->/g, " ")
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return "";
+  return plain.length > maxLen ? `${plain.slice(0, maxLen)}...` : plain;
+}
 
 function escapeTagName(tag: string): string {
   return tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

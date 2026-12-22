@@ -662,7 +662,7 @@ export async function buildWeixinCloudRuntimeSnapshot(
     .map(id => allRegexes.find(item => item.id === id))
     .filter((item): item is RegexConfig => Boolean(item));
 
-  const memoryConfig = loadMemoryConfig();
+  const memoryConfig = loadMemoryConfig(character.id);
   const memories = await loadMemoryEntries(character.id);
   const chatAppSettings = loadChatAppSettings();
   const promptContext = await buildWeixinCloudPromptContext({

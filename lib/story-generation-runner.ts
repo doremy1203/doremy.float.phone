@@ -3,7 +3,7 @@
 // 切回来时结果已经写进存储。页面只负责发起生成、订阅状态。
 
 import { generateStoryCompletion, type StoryGenerationOptions } from "./story-engine";
-import { loadStoryMessages, pushStoryMessage, type StoryCharacterSettings, type StoryMessage } from "./story-storage";
+import { loadStoryMessages, pushStoryMessage, resolveStoryMemorySettings, type StoryCharacterSettings, type StoryMessage } from "./story-storage";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { incrementEventCounter } from "./memory-storage";
 
@@ -103,13 +103,20 @@ export async function runStoryGeneration(request: StoryGenerationRequest): Promi
       signal: run.controller.signal,
     });
     if (!isCurrent()) return false;
+    const memorySettings = resolveStoryMemorySettings({
+      memorySettings: request.storyMemory?.memorySettings,
+      independentStory: request.storyMemory?.independent,
+    });
+    // 写入公共短期时间线的分线不再额外保存一套 branchMemorySummary；
+    // 只有明确关闭公共时间线写入的分线，才保留单独的未入轴摘要用于分线共享。
+    const useStandaloneBranchSummary = request.writeBranchMemory && !memorySettings.writePublicShortTermMemory;
     pushStoryMessage({
       sessionId,
       role: "assistant",
       rawContent: result.rawText,
       renderedContent: result.renderedText,
       storySummary: result.storySummary,
-      branchMemorySummary: request.writeBranchMemory ? result.storySummary : "",
+      branchMemorySummary: useStandaloneBranchSummary ? result.storySummary : "",
       regexSignature: result.regexSignature,
       parserVersion: result.parserVersion,
     });

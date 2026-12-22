@@ -26,7 +26,7 @@ import { loadCharacters } from "@/lib/character-storage";
 import { getAllPosts } from "@/lib/moments-storage";
 import type { LLMMessage } from "@/lib/llm-prompt-assembler";
 import { getWeekStartIso } from "@/lib/calendar-utils";
-import { loadStorySessions, loadStoryMessages } from "@/lib/story-storage";
+import { loadStorySessions, loadStoryMessages, resolveStoryMemorySettings } from "@/lib/story-storage";
 import { previewStoryPromptPayload } from "@/lib/story-engine";
 import { loadVnSessions, loadVnMessages } from "@/lib/vn-storage";
 import { previewVnPromptPayload } from "@/lib/vn-engine";
@@ -522,8 +522,21 @@ export function DebugPromptPanel() {
         try {
             const session = loadStorySessions().find(s => s.characterId === storyCharacterId);
             const history = session ? loadStoryMessages(session.id) : [];
+            const memorySettings = resolveStoryMemorySettings(session);
             const result = await previewStoryPromptPayload(storyCharacterId, history, {
+                sessionFoldTags: session?.foldTags,
                 sessionContextExcludedTags: session?.contextExcludedTags,
+                settings: session?.settings,
+                participantIds: session?.participantIds?.length ? session.participantIds : [storyCharacterId],
+                storyMemory: session ? {
+                    independent: session.independentStory,
+                    inheritRecentMemory: session.inheritRecentMemory ?? true,
+                    startedAt: session.createdAt,
+                    sessionId: session.id,
+                    ownerType: session.ownerType || "single",
+                    ownerId: session.ownerId || session.characterId,
+                    memorySettings,
+                } : undefined,
             });
             setStoryResult(result);
             setExpandedIdx(new Set()); setBadgesShownIdx(new Set());

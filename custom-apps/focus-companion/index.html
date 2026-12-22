@@ -1640,27 +1640,48 @@ async function onAway(sec, since) {
   const grace = Number(cfg('graceSec') || 8);
   if (sec <= grace) { pushMsg(s, 'sys', `离开 ${Math.round(sec)} 秒，在宽限（${grace}秒）内，不计违规`); await saveSession(); render(); return; }
   /* 白名单应用内的时间不算「逃跑」：查离开期间打开过的应用轨迹，而不是
-     回来时的当前应用（那时前台已经是 Float 自己）。只有轨迹里的应用全在白名单，
-     才算合规离开；混进任意一个非白名单应用，就继续按原规则处理。 */
+     回来时的当前应用（那时前台已经是 Float 自己）。轨迹里没有任何白名单外的
+     应用就算合规离开 —— 包括只回过桌面、熄屏锁屏、或只是在 Float 里换了页面
+     （Float、桌面、输入法这些包在轨迹里本来就被忽略，所以轨迹可能是空的，空的一样放行）。
+     混进任何一个非白名单应用才继续按原规则处理，并把是哪个应用写进原因。 */
+  let awayReason = '';
   if (since && API && API.device && typeof API.device.foregroundTrace === 'function') {
     try {
       const trace = await sdk(() => API.device.foregroundTrace({ startMs: since }), null);
-      const rows = (trace && trace.ok && Array.isArray(trace.packages)) ? trace.packages : [];
-      const allowed = new Set(lockedAppsFor());
-      const own = pkg => pkg === 'app.floatphone.shell' || pkg === 'app.floatphone.shell.dev'
-        || pkg === 'com.android.systemui';
-      const bad = rows.map(x => String((x && x.package) || '')).filter(Boolean)
-        .filter(pkg => !own(pkg) && !allowed.has(pkg));
-      if (rows.length && !bad.length) {
-        const names = rows.map(x => x.label || x.package).filter(Boolean).slice(0, 3).join('、');
-        pushMsg(s, 'sys', `离开 ${Math.round(sec)} 秒：${names || '白名单应用'} 在本次白名单里，不计违规`);
-        await saveSession(); render();
-        return;
+      if (!trace || !trace.ok) {
+        awayReason = '读不到离开期间的应用记录，没法按白名单豁免'
+          + (trace && trace.needPermission === 'usage_stats' ? '（还没给「使用情况访问」权限）' : '');
+      } else {
+        const rows = Array.isArray(trace.packages) ? trace.packages : [];
+        const allowed = new Set(lockedAppsFor());
+        /* Float 自己、系统界面、桌面都不算「打开了别的应用」。常见桌面的包名也列在这里：
+           老版本壳的轨迹里可能还带着桌面。 */
+        const own = pkg => pkg === 'app.floatphone.shell' || pkg === 'app.floatphone.shell.dev'
+          || pkg === 'com.android.systemui'
+          || ['com.hihonor.android.launcher', 'com.huawei.android.launcher', 'com.android.launcher',
+              'com.android.launcher3', 'com.google.android.apps.nexuslauncher', 'com.miui.home',
+              'com.oppo.launcher', 'com.bbk.launcher2'].indexOf(pkg) >= 0;
+        const bad = rows.filter(x => {
+          const pkg = String((x && x.package) || '');
+          return pkg && !own(pkg) && !allowed.has(pkg);
+        });
+        if (!bad.length) {
+          const names = rows.filter(x => !own(String((x && x.package) || '')))
+            .map(x => x.label || x.package).filter(Boolean).slice(0, 3).join('、');
+          pushMsg(s, 'sys', names
+            ? `离开 ${Math.round(sec)} 秒：${names} 在本次白名单里，不计违规`
+            : `离开 ${Math.round(sec)} 秒：期间没有打开白名单外的应用，不计违规`);
+          await saveSession(); render();
+          return;
+        }
+        awayReason = '离开期间打开了不在白名单里的应用：' + bad.map(x => x.label || x.package).slice(0, 3).join('、');
       }
     } catch (e) { }
+  } else {
+    awayReason = '当前壳版本读不到应用轨迹，没法按白名单豁免';
   }
   s.violations = s.violations || [];
-  const v = { type: 'leave', at: Date.now(), detail: `中途离开 ${Math.round(sec)} 秒`, excused: false };
+  const v = { type: 'leave', at: Date.now(), detail: `中途离开 ${Math.round(sec)} 秒${awayReason ? '（' + awayReason + '）' : ''}`, excused: false };
   s.violations.push(v);
   bumpSelfTasks(s, -12, '你中途离开了 ' + Math.round(sec) + ' 秒');
   await coinDeductFor('专注中离开', 'leave');
@@ -1673,13 +1694,13 @@ async function onAway(sec, since) {
   const lockLvl = assistLevelFor(s);
   if (lockLvl === 'L3') {
     /* 承诺书已预授权：不问原因，直接按惩罚库执行 */
-    pushMsg(s, 'sys', `⚠️ 承诺死锁：中途离开 ${Math.round(sec)} 秒（超宽限）—— 按承诺自动开罚`);
-    await syncTimeline(pickOneChar(s.charIds), '承诺死锁期间用户中途离开 ' + Math.round(sec) + ' 秒，按承诺自动开罚（无需确认）。', 'lock_pledge_leave', {});
+    pushMsg(s, 'sys', `⚠️ 承诺死锁：中途离开 ${Math.round(sec)} 秒（超宽限）—— 按承诺自动开罚${awayReason ? '。原因：' + awayReason : ''}`);
+    await syncTimeline(pickOneChar(s.charIds), '承诺死锁期间用户中途离开 ' + Math.round(sec) + ' 秒，按承诺自动开罚（无需确认）。' + (awayReason ? '原因：' + awayReason : ''), 'lock_pledge_leave', {});
     await triggerPunish('锁机承诺：中途离开', {});
     return;
   }
-  if (cfg('punishEnabled') && cfg('punishTrigger').leave) askAwayExcuse(v, Math.round(sec));
-  else pushMsg(s, 'sys', `⚠️ 记录一次中途离开（${Math.round(sec)} 秒）`);
+  if (cfg('punishEnabled') && cfg('punishTrigger').leave) askAwayExcuse(v, Math.round(sec), awayReason);
+  else pushMsg(s, 'sys', `⚠️ 记录一次中途离开（${Math.round(sec)} 秒${awayReason ? '，' + awayReason : ''}）`);
 }
 /* L3 暂停冷静期：倒计时结束前不许确认暂停（One Sec 式冷却） */
 function openLockCooldownSheet() {
@@ -2103,15 +2124,18 @@ function openLockedAppsSheet() {
     ${oldWl.length ? `<div class="hr"></div><div class="tiny">旧手填白名单档案（未签发）：${oldWl.map(x => esc(x.name)).join('、')}</div>` : ''}
     <button class="btn ghost block mt8" data-act="closeSheet">关闭</button>`);
 }
-function askAwayExcuse(v, sec) {
+function askAwayExcuse(v, sec, reason) {
   const passes = activeWlPasses();
+  const resident = cfg('lockedApps') || [];
   const used = S.session.excuseUsed || 0;
-  const canExcuse = passes.length > 0 && used < 3;
+  /* 常驻白名单里的应用同样算合规离开，所以只有常驻白名单、没有通行证时也给申诉按钮。 */
+  const canExcuse = (passes.length > 0 || resident.length > 0) && used < 3;
   const w = openSheet(`<h3 style="color:#ff9aa6">⚠️ 检测到中途离开</h3>
-    <div class="sub">你在专注中离开页面 <b>${sec} 秒</b>。主动点「暂停」不算违规；切后台、划掉 APP、离开专注页都算。</div>
-    ${canExcuse ? `<div class="tiny mt10">可以放行的：${passes.map(x => esc(x.app)).join('、')}${(cfg('lockedApps') || []).length ? '、常驻白名单 ' + (cfg('lockedApps') || []).length + ' 个' : ''}</div>
-      <button class="btn block mt6" data-ex="wl">我去的是白名单应用</button>` : `<div class="tiny mt10">没有生效中的通行证，常驻白名单也是空的 —— 要去某个应用的话，先向 TA 申请。</div>
-      <button class="btn block mt6" data-act="wlApplyOpen">🎟 向 TA 申请通行证</button>`}
+    <div class="sub">你在专注中离开页面 <b>${sec} 秒</b>。回桌面、熄屏锁屏、在 Float 里换页面、去白名单应用都不算；只有离开期间打开了白名单外的应用才算违规。主动点「暂停」也不算。</div>
+    ${reason ? `<div class="tiny mt6" style="color:#ffb4be">原因：${esc(reason)}</div>` : ''}
+    ${canExcuse ? `<div class="tiny mt10">可以放行的：${passes.map(x => esc(x.app)).join('、')}${resident.length ? (passes.length ? '、' : '') + '常驻白名单 ' + resident.length + ' 个' : ''}</div>
+      <button class="btn block mt6" data-ex="wl">我去的是白名单应用</button>` : used < 3 ? `<div class="tiny mt10">没有生效中的通行证，常驻白名单也是空的 —— 要去某个应用的话，先向 TA 申请。</div>
+      <button class="btn block mt6" data-act="wlApplyOpen">🎟 向 TA 申请通行证</button>` : `<div class="tiny mt10">这一场的申诉机会已经用完。</div>`}
     <div class="row mt10" style="gap:10px"><button class="btn ghost grow" data-ex="a">我认罚</button>
     <button class="btn warn grow" data-ex="a2">认罚并加重</button></div>
     <div class="tiny mt10">剩余申诉机会：${Math.max(0, 3 - used)} 次</div>`);
@@ -2123,7 +2147,8 @@ function askAwayExcuse(v, sec) {
       S.session.excuseUsed = used + 1; v.excused = true;
       const p0 = activeWlPasses()[0];
       if (p0) { p0.uses = (p0.uses || 0) + 1; if (p0.dbId) await DB.update(T.WLP, p0.dbId, JSON.parse(JSON.stringify(p0))); }
-      pushMsg(S.session, 'sys', '已申诉：离开期间在通行证应用（' + (p0 ? p0.app : '') + '）内，本次不计违规');
+      const where = p0 ? p0.app : ((resident[0] || {}).name || '白名单应用');
+      pushMsg(S.session, 'sys', '已申诉：离开期间在白名单应用（' + where + '）内，本次不计违规');
       await saveSession(true); render(); return;
     }
     await triggerPunish('专注中离开', act === 'a2' ? { forceMult: 2 } : {});
@@ -2933,6 +2958,85 @@ function activeWlPasses() {
     }
   }
   return (S.wlPasses || []).filter(x => x.status === 'active');
+}
+/* 角色在聊天里直接签发通行证（不必先由用户在 APP 里申请）。
+   同一应用已有生效中的通行证时，这一次等于延长。签完立刻重推看守锁白名单。 */
+async function issueWlPassByCharacter(appArg, minutesArg, reasonArg, cid) {
+  const wanted = String(appArg || '').trim();
+  if (!wanted) return { ok: false, error: '需要 app（手机上的应用名，例如 小红书）' };
+  /* 隐藏运行环境不会走 boot/loadAll：不补加载的话，这里重推的白名单会把别的生效通行证挤掉。 */
+  if (!S.wlPassesLoaded) await loadAll();
+  if (!S.session) S.session = (S.sessions || []).filter(x => x.status === 'running').sort((a, b) => (b.startAt || 0) - (a.startAt || 0))[0] || null;
+  const focusRunning = !!(S.session && S.session.status === 'running');
+  if (!focusRunning) {
+    /* 没有网页会话时，可能还有预约的长时段锁机在跑；两边都没在跑就不需要通行证。 */
+    let st = null;
+    if (API && API.device && typeof API.device.lockStatus === 'function') st = await sdk(() => API.device.lockStatus(), null).catch(() => null);
+    if (!st || !st.running) return { ok: false, error: '现在没有在专注，看守锁也没在运行，用不着通行证' };
+  }
+  if (!Array.isArray(S.draft.appList) || !S.draft.appList.length) {
+    try {
+      const res = await sdk(() => API.device.appsList(), null);
+      S.draft.appList = res && res.ok ? (res.apps || []) : [];
+    } catch (e) { S.draft.appList = []; }
+  }
+  const key = wanted.toLowerCase();
+  const list = S.draft.appList || [];
+  const hit = list.find(x => String(x.label || '').toLowerCase() === key)
+    || list.find(x => String(x.package || '').toLowerCase() === key)
+    || list.find(x => String(x.label || '').toLowerCase().indexOf(key) >= 0);
+  if (!hit || !hit.package) return { ok: false, error: '手机上没找到叫「' + wanted + '」的应用' };
+  const pkg = String(hit.package);
+  const label = String(hit.label || wanted);
+  const minutes = Math.max(1, Math.min(30, Math.round(Number(minutesArg) || 15)));
+  const reason = String(reasonArg || '').trim().slice(0, 60);
+  activeWlPasses();
+  const now = Date.now();
+  const existing = (S.wlPasses || []).find(p => p.status === 'active' && String(p.package || p.pkg || '') === pkg);
+  let rec; let extended = false;
+  if (existing) {
+    existing.expireAt = Math.max(now, Number(existing.expireAt) || now) + minutes * 60000;
+    existing.minutes = (Number(existing.minutes) || 0) + minutes;
+    if (reason) existing.reason = reason;
+    if (existing.dbId) await DB.update(T.WLP, existing.dbId, JSON.parse(JSON.stringify(existing)));
+    rec = existing; extended = true;
+  } else {
+    rec = {
+      id: 'wlp_' + now.toString(36) + Math.random().toString(36).slice(2, 5), app: label, reason: reason || '角色直接签发',
+      minutes, conditions: '', reply: '', package: pkg, decision: 'approve', status: 'active', issuedBy: 'character',
+      issuedAt: now, expireAt: now + minutes * 60000, uses: 0, trustAtIssue: wlTrust(), charIds: cid ? [cid] : [], at: now
+    };
+    const r = await DB.create(T.WLP, JSON.parse(JSON.stringify(rec)));
+    if (r) rec.dbId = r.id;
+    S.wlPasses = [rec].concat(S.wlPasses || []);
+  }
+  /* 查岗一次只挂一张：已经有等着查的通行证时，不把它覆盖掉。 */
+  if (!(S.settings.wlCheckin && !S.settings.wlCheckin.done)) scheduleWlCheckin(rec);
+  syncLockNow();
+  render();
+  return { ok: true, app: label, package: pkg, minutes, extended, expireAt: rec.expireAt };
+}
+/* 角色作废通行证（自己签发的或审批过的都行）：看守锁立即恢复拦截。 */
+async function revokeWlPassByCharacter(appArg) {
+  const wanted = String(appArg || '').trim();
+  if (!wanted) return { ok: false, error: '需要 app（通行证对应的应用名）' };
+  if (!S.wlPassesLoaded) await loadAll();
+  const key = wanted.toLowerCase();
+  const targets = activeWlPasses().filter(p => {
+    const name = String(p.app || '').toLowerCase();
+    const pkg = String(p.package || p.pkg || '').toLowerCase();
+    return name === key || pkg === key || name.indexOf(key) >= 0;
+  });
+  if (!targets.length) return { ok: false, error: '没有找到「' + wanted + '」生效中的通行证' };
+  for (const p of targets) {
+    p.status = 'revoked';
+    if (p.dbId) await DB.update(T.WLP, p.dbId, JSON.parse(JSON.stringify(p)));
+    cancelWlCheckinNative(p.id);
+  }
+  if (!S.session) S.session = (S.sessions || []).filter(x => x.status === 'running').sort((a, b) => (b.startAt || 0) - (a.startAt || 0))[0] || null;
+  syncLockNow();
+  render();
+  return { ok: true, apps: targets.map(p => p.app) };
 }
 function wlTrust() { return Number(S.settings.wlTrust) || 0; }
 async function wlTrustAdd(d, why) {
@@ -5301,7 +5405,7 @@ VIEWS.setup = function () {
     <div class="row between"><h3>监督与惩罚</h3>
       <button class="btn sm ${cfg('punishEnabled') ? 'warn' : 'ghost'}" data-act="toggleSetting" data-k="punishEnabled">${cfg('punishEnabled') ? '惩罚模式已开 · 点此只记录' : '仅记录不罚 · 点此开启'}</button></div>
     <button class="btn sm block mt10" data-act="quizMixOpen">⚙️ 出题配比与题库分类（惩罚 / 校验共用）</button>
-    <div class="sub">违规场景：中途离开专注页、任务超时未完成、未开倒计时直接开始任务、考核未通过、预约专注没开始。</div>
+    <div class="sub">违规场景：专注中打开白名单外的应用、任务超时未完成、未开倒计时直接开始任务、考核未通过、预约专注没开始。</div>
     <div class="chips mt8">
       <button class="chip ${cfg('punishTrigger').leave ? 'on' : ''}" data-act="toggleTrigger" data-k="leave">中途离开触发</button>
       <button class="chip ${cfg('punishTrigger').timeout ? 'on' : ''}" data-act="toggleTrigger" data-k="timeout">超时未完成触发</button>
@@ -5328,10 +5432,10 @@ VIEWS.setup = function () {
     <div class="row between"><span class="tiny">白名单应用（专注中离开去看它，可申诉豁免，每次最多 3 次）</span>
       <button class="btn sm ghost" data-act="addWhite">＋ 添加</button></div>
     <div class="chips mt6">${wl.length ? wl.map((x, i) => `<button class="chip" data-act="delWhiteAsk" data-i="${i}">${esc(x.name)} ✕</button>`).join('')
-      : `<span class="tiny">未设置白名单 —— 专注中离开一律按违规处理。</span>`}</div>
+      : `<span class="tiny">未设置白名单 —— 专注中打开任何其他应用都按违规处理。</span>`}</div>
   </div>
   <button class="btn primary block" style="min-height:52px;font-size:15px" data-act="startFocus">开始专注</button>
-  <div class="tiny center mt10">开启后请留在本页：切后台、划掉 APP 都会按离开计时。</div>`;
+  <div class="tiny center mt10">开启后请留在本页：离开期间打开过白名单外的应用，回来就会记一次「中途离开」。</div>`;
 };
 VIEWS.roles = function () {
   const sel = cfg('charIds') || [];
@@ -8228,11 +8332,11 @@ VIEWS.help = function () {
     <b>硬边界</b>：催促走宿主定时任务，小手机完全关闭时不实时运行，重开补跑；开罚只能在小手机被打开时执行。</div></details>
   <details class="card"><summary><span>关于「应用锁定」的边界</span></summary>
     <div class="tiny" style="line-height:1.8">本 APP 是跑在小手机里的网页应用，没有系统级权限，<b>无法真正锁住手机上的其他 APP</b>。实际做法是：<br>
-    1. 专注期间切出去、切后台、划掉进程，回来时会被记录为「中途离开」；<br>
+    1. 专注期间打开白名单外的应用，回来时会被记录为「中途离开」；只回桌面、熄屏锁屏、在 Float 里换页面、去白名单应用都不算；<br>
     2. 触发惩罚后 APP 进入全屏锁定页，必须做完惩罚才解锁；<br>
     3. 想更接近「锁机」，请把专注页留在前台，并用手机自带的专注模式／屏幕使用时间限制。</div></details>
   <details class="card"><summary><span>离开是怎么被检测到的</span></summary>
-    <div class="tiny" style="line-height:1.8">页面隐藏事件 + 计时心跳双重检测。≤ 宽限时间不记违规；主动点「暂停」不算违规但要写明原因并冻结计时。休息阶段不检测、不惩罚。</div></details>
+    <div class="tiny" style="line-height:1.8">页面隐藏事件 + 计时心跳双重检测。≤ 宽限时间不记违规；主动点「暂停」不算违规但要写明原因并冻结计时。休息阶段不检测、不惩罚。<br>离开超过宽限后会查这段时间打开过的应用：没有白名单外的应用就不算违规；有才记违规，并在弹窗和记录里写明是哪个应用。读不到应用记录（没给「使用情况访问」权限）时无法豁免，同样会写明原因。</div></details>
   <details class="card"><summary><span>两套记忆库</span></summary>
     <div class="tiny" style="line-height:1.8"><b>对外记忆库（角色可见）</b>：任务完成状态、专注时长、你写的总结、睡眠报告、惩罚与奖励记录、角色自己的任务进度。<br>
     <b>私密学习记忆库（角色看不到）</b>：错题、薄弱点、答疑记录。只有出题、点拨和惩罚练习会调用它，角色在对话里不会主动提起。</div></details>
@@ -18882,11 +18986,14 @@ function registerTools() {
   /* 1) 查我的专注情况 */
   API.tools.handle('focusStats', async (args) => {
     await ensureBasics();
+    if (!S.wlPassesLoaded) await loadAll();
     const sess = (await DB.list(T.SESSION)).map(r => r.data || r).filter(x => x && x.startAt);
     const st = statBriefOf(sess, String((args && args.range) || 'week'));
+    /* 顺带报一下生效中的应用通行证：角色不用另调工具就知道现在放行了什么、还剩多久。 */
+    const activePasses = activeWlPasses().map(p => ({ app: p.app, minutesLeft: Math.max(0, Math.round(((p.expireAt || 0) - Date.now()) / 60000)) }));
     return {
       success: true,
-      data: st,
+      data: { ...st, activePasses },
       userNotice: `${st.range}专注 ${st.focusMinutes} 分钟 · ${st.sessions} 次 · 通过率 ${st.passRate}%`
     };
   });
@@ -19029,6 +19136,27 @@ function registerTools() {
       data: { unlocked: true, wasRunning: running },
       userNotice: running ? '专注已结束，看守锁和勿扰都解除了' : '看守锁已解除',
     };
+  });
+  /* 6b) 角色直接签发 / 作废专注通行证：不用先由用户申请，也不用解除整段看守锁。 */
+  API.tools.handle('focusPassIssue', async (args, ctx) => {
+    await ensureBasics();
+    const cid = (ctx && ctx.characterId) || (args && args.characterId) || anyCharId();
+    const res = await issueWlPassByCharacter(args && args.app, args && args.minutes, args && args.reason, cid);
+    if (!res.ok) return { success: false, error: res.error, userNotice: '通行证没有签发' };
+    if (cid) await syncTimeline(cid, '角色签发通行证：' + res.app + ' · ' + res.minutes + ' 分钟' + (res.extended ? '（延长）' : '') + (res.expireAt ? '，到 ' + hm(res.expireAt) : ''), 'wl_issue', {});
+    return {
+      success: true,
+      data: res,
+      userNotice: '🎟 ' + res.app + ' 的通行证已' + (res.extended ? '延长' : '签发') + '：' + res.minutes + ' 分钟'
+    };
+  });
+  API.tools.handle('focusPassRevoke', async (args, ctx) => {
+    await ensureBasics();
+    const cid = (ctx && ctx.characterId) || (args && args.characterId) || anyCharId();
+    const res = await revokeWlPassByCharacter(args && args.app);
+    if (!res.ok) return { success: false, error: res.error, userNotice: '没有可作废的通行证' };
+    if (cid) await syncTimeline(cid, '角色作废通行证：' + res.apps.join('、'), 'wl_revoke', {});
+    return { success: true, data: res, userNotice: '通行证已作废：' + res.apps.join('、') };
   });
   /* 角色小手段：只有好感度达到用户设定阈值，才允许把密码告诉用户。
      密码不在设置页/锁页/通知里展示；这里返回给角色，由角色决定说或继续逗。 */

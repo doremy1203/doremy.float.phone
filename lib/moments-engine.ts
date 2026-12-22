@@ -220,7 +220,7 @@ async function resolveAssemblerInput(
     // 7. Load long-term memories (NPC doesn't share the character's memory)
     let coreMemories = "";
     let longTermMemories = "";
-    const memConfig = loadMemoryConfig();
+    const memConfig = loadMemoryConfig(characterId);
     if (task !== "npc") {
         try {
             const coreResultsPromise = retrieveCoreMemoriesForPrompt(characterId, memConfig);

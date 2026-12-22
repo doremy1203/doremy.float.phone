@@ -5,6 +5,7 @@ import type { MemoryEntry, MemoryConfig } from "./memory-types";
 import { DEFAULT_MEMORY_CONFIG } from "./memory-types";
 import { kvGet, kvSet, kvRemove, registerKvMigration, registerDynamicPrefix } from "./kv-db";
 import { openIndexedDbAtLeast } from "./idb-open";
+import { getCharacterBinding, loadBindingConfig, saveBindingConfig, setCharacterBinding } from "./settings-storage";
 
 // ── Long-term memory DB (unchanged from v1) ──
 
@@ -175,35 +176,39 @@ export async function getMemoryCountByType(
 
 // ── Config (localStorage for fast sync access) ──
 
-export function loadMemoryConfig(): MemoryConfig {
+function normalizeMemoryConfig(parsed: Partial<MemoryConfig>, base: MemoryConfig): MemoryConfig {
+    return {
+        ...base,
+        ...parsed,
+        shortTermAllowedSources: {
+            ...base.shortTermAllowedSources,
+            ...(parsed.shortTermAllowedSources ?? {}),
+        },
+        // 旧配置迁移：首次升级时沿用原来源选择，之后与短期来源开关独立。
+        longTermAllowedSources: {
+            ...base.longTermAllowedSources,
+            ...(parsed.longTermAllowedSources ?? parsed.shortTermAllowedSources ?? {}),
+        },
+        shortTermSourceLimits: {
+            ...base.shortTermSourceLimits,
+            ...(parsed.shortTermSourceLimits ?? {}),
+        },
+        shortTermAppLimits: {
+            ...base.shortTermAppLimits,
+            ...(parsed.shortTermAppLimits ?? {}),
+        },
+        shortTermLimitVersion: parsed.shortTermLimitVersion ?? base.shortTermLimitVersion ?? 0,
+    };
+}
+
+function loadGlobalMemoryConfigRaw(): MemoryConfig {
     if (typeof window === "undefined") return { ...DEFAULT_MEMORY_CONFIG };
     try {
         const raw = kvGet(CONFIG_KEY);
         if (!raw) return { ...DEFAULT_MEMORY_CONFIG };
         const parsed = JSON.parse(raw) as Partial<MemoryConfig>;
-        const config: MemoryConfig = {
-            ...DEFAULT_MEMORY_CONFIG,
-            ...parsed,
-            shortTermAllowedSources: {
-                ...DEFAULT_MEMORY_CONFIG.shortTermAllowedSources,
-                ...(parsed.shortTermAllowedSources ?? {}),
-            },
-            // 旧配置迁移：首次升级时沿用原来源选择，之后与短期来源开关独立。
-            longTermAllowedSources: {
-                ...DEFAULT_MEMORY_CONFIG.longTermAllowedSources,
-                ...(parsed.longTermAllowedSources ?? parsed.shortTermAllowedSources ?? {}),
-            },
-            shortTermSourceLimits: {
-                ...DEFAULT_MEMORY_CONFIG.shortTermSourceLimits,
-                ...(parsed.shortTermSourceLimits ?? {}),
-            },
-            shortTermAppLimits: {
-                ...DEFAULT_MEMORY_CONFIG.shortTermAppLimits,
-                ...(parsed.shortTermAppLimits ?? {}),
-            },
-            shortTermLimitVersion: parsed.shortTermLimitVersion ?? 0,
-        };
-        // Migrate values that exactly match the previous built-in defaults. Other custom values are preserved; a custom value identical to an old default cannot be distinguished from that default.
+        const config = normalizeMemoryConfig(parsed, DEFAULT_MEMORY_CONFIG);
+        // Migrate values that exactly match the previous built-in defaults. Other custom values are preserved.
         if ((parsed.shortTermLimitVersion ?? 0) < 2) {
             const limits = { ...(config.shortTermAppLimits ?? {}) };
             if (limits.chat === 30) limits.chat = 0;
@@ -220,9 +225,93 @@ export function loadMemoryConfig(): MemoryConfig {
     }
 }
 
-export function saveMemoryConfig(config: MemoryConfig): void {
+/** Global defaults，或绑定里为该角色单独配置的完整记忆设置（含记忆截断值/来源开关/自动总结/提示词）。 */
+export function loadMemoryConfig(characterId?: string): MemoryConfig {
+    const globalConfig = loadGlobalMemoryConfigRaw();
+    if (!characterId || typeof window === "undefined") return globalConfig;
+    try {
+        const binding = loadBindingConfig().characterBindings.find(item => item.characterId === characterId);
+        if (binding?.memoryConfig) return normalizeMemoryConfig(binding.memoryConfig, globalConfig);
+    } catch { /* fall back to global */ }
+    return globalConfig;
+}
+
+/** 群聊共用一份上下文：Token/条数预算取参与角色中的最大值，来源开关取任一参与者开启。 */
+export function loadMemoryConfigForCharacters(characterIds: string[]): MemoryConfig {
+    const ids = [...new Set(characterIds.filter(Boolean))];
+    const globalConfig = loadGlobalMemoryConfigRaw();
+    if (ids.length === 0) return globalConfig;
+    const configs = ids.map(id => loadMemoryConfig(id));
+    if (configs.length === 1) return configs[0];
+    const maxNumber = (key: "shortTermTokenBudget" | "longTermTokenBudget" | "coreMemoryTokenBudget" | "maxLongTermEntries") =>
+        Math.max(...configs.map(config => Number(config[key]) || 0));
+    const mergeAllowed = (key: "shortTermAllowedSources" | "longTermAllowedSources") => {
+        const merged: Record<string, boolean> = { ...(globalConfig[key] ?? {}) };
+        for (const config of configs) {
+            for (const [source, allowed] of Object.entries(config[key] ?? {})) {
+                if (allowed === true) merged[source] = true;
+                else if (merged[source] === undefined) merged[source] = false;
+            }
+        }
+        return merged;
+    };
+    const mergeAppLimits = () => {
+        const merged: Record<string, number> = { ...(globalConfig.shortTermAppLimits ?? {}) };
+        const keys = new Set(configs.flatMap(config => Object.keys((config.shortTermAppLimits ?? {}) as Record<string, number>)));
+        for (const key of keys) {
+            const values = configs
+                .map(config => (config.shortTermAppLimits as Record<string, number> | undefined)?.[key])
+                .filter((value): value is number => typeof value === "number");
+            if (values.includes(0)) merged[key] = 0;
+            else if (values.length) merged[key] = Math.max(...values);
+        }
+        return merged;
+    };
+    return {
+        ...globalConfig,
+        autoSummarizeEnabled: configs.some(config => config.autoSummarizeEnabled),
+        autoBuildCoreEnabled: configs.some(config => config.autoBuildCoreEnabled),
+        vectorRecallEnabled: configs.some(config => config.vectorRecallEnabled),
+        maxLongTermEntries: maxNumber("maxLongTermEntries"),
+        shortTermTokenBudget: maxNumber("shortTermTokenBudget"),
+        longTermTokenBudget: maxNumber("longTermTokenBudget"),
+        coreMemoryTokenBudget: maxNumber("coreMemoryTokenBudget"),
+        shortTermAllowedSources: mergeAllowed("shortTermAllowedSources") as MemoryConfig["shortTermAllowedSources"],
+        longTermAllowedSources: mergeAllowed("longTermAllowedSources") as MemoryConfig["longTermAllowedSources"],
+        shortTermAppLimits: mergeAppLimits() as MemoryConfig["shortTermAppLimits"],
+    };
+}
+
+export function saveMemoryConfig(config: MemoryConfig, characterId?: string): void {
     if (typeof window === "undefined") return;
-    kvSet(CONFIG_KEY, JSON.stringify(config));
+    const normalized = normalizeMemoryConfig(config, DEFAULT_MEMORY_CONFIG);
+    if (!characterId) {
+        kvSet(CONFIG_KEY, JSON.stringify(normalized));
+        return;
+    }
+    const bindings = loadBindingConfig();
+    const binding = getCharacterBinding(bindings, characterId);
+    saveBindingConfig(setCharacterBinding(bindings, { ...binding, memoryConfig: normalized }));
+}
+
+/** 清除角色的记忆设置覆盖，回到继承全局默认。 */
+export function clearCharacterMemoryConfig(characterId: string): void {
+    if (typeof window === "undefined") return;
+    const bindings = loadBindingConfig();
+    const existing = bindings.characterBindings.find(binding => binding.characterId === characterId);
+    if (!existing?.memoryConfig) return;
+    const rest = { ...existing };
+    delete rest.memoryConfig;
+    saveBindingConfig(setCharacterBinding(bindings, rest));
+}
+
+export function hasCharacterMemoryConfig(characterId: string): boolean {
+    if (!characterId || typeof window === "undefined") return false;
+    try {
+        return Boolean(loadBindingConfig().characterBindings.find(binding => binding.characterId === characterId)?.memoryConfig);
+    } catch {
+        return false;
+    }
 }
 
 // ── Per-character event counter (localStorage) ──
@@ -354,8 +443,8 @@ export function getEventCounter(characterId: string): number {
     return val ? parseInt(val, 10) || 0 : 0;
 }
 
-export function incrementEventCounter(characterId: string): number {
-    const next = getEventCounter(characterId) + 1;
+export function incrementEventCounter(characterId: string, delta = 1): number {
+    const next = getEventCounter(characterId) + Math.max(0, Math.floor(delta));
     if (typeof window !== "undefined") {
         kvSet(EVENT_COUNTER_PREFIX + characterId, String(next));
     }

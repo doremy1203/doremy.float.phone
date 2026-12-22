@@ -196,7 +196,7 @@ async function runGeneration(
     let coreMemories = "";
     let longTermMemories = "";
     try {
-        const memConfig = loadMemoryConfig();
+        const memConfig = loadMemoryConfig(targetCharacterId);
         const retrievalContext = `${character.name}的人际关系、家人、朋友、同事与生活圈。${hint.trim()}`;
         const [coreResults, longTermResults] = await Promise.all([
             retrieveCoreMemoriesForPrompt(targetCharacterId, memConfig),

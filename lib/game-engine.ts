@@ -83,7 +83,7 @@ export async function buildGameRolePackage(input: {
 
   const userIdentity = resolveUserIdentity(input.characterId, GAME_BINDING_APP_ID);
   const userName = userIdentity?.name || "用户";
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(input.characterId);
 
   const shortTerm = input.mode === "full"
     ? prepareShortTermContext(input.characterId, GAME_PROMPT_APP_ID, { userName, history: [] })

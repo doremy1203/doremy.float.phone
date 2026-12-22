@@ -484,7 +484,7 @@ export async function generateCoCreateReply(
   const appTags = [COCREATE_APP_ID, mode];
   const projectContext = buildProjectContext(workingSession, mode);
   const currentChapter = formatCurrentChapterForPrompt(workingSession);
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(runtime.character.id);
   const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(
     runtime.character.id,
     COCREATE_APP_ID,
@@ -768,7 +768,7 @@ export async function previewCoCreatePromptPayload(
   const appTags = [COCREATE_APP_ID, mode];
   const projectContext = buildProjectContext(workingSession, mode);
   const currentChapter = formatCurrentChapterForPrompt(workingSession);
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(runtime.character.id);
   const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(
     runtime.character.id,
     COCREATE_APP_ID,

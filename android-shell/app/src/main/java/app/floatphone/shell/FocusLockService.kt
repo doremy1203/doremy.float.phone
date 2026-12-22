@@ -120,7 +120,10 @@ class FocusLockService : Service() {
                 return
             }
             val fg = currentForegroundPackage()
+            // 角色锁的临时通行证在有效期内时，它锁的应用看守锁同样放行 —— 一张通行证两把锁都认。
+            // 到期后 temporaryPassCovers 自动为 false，看守锁恢复拦截，不需要谁来通知。
             if (fg.isNotEmpty() && fg != packageName && blockedPackages().contains(fg)
+                && !PlayfulAppLockService.temporaryPassCovers(this@FocusLockService, fg)
                 && now - lastBlockAt > 4000) {
                 lastBlockAt = now
                 blockedCount++

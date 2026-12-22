@@ -64,7 +64,7 @@ import {
     resolveStatusRegionComposition,
     resolveStatusRegionFullExample,
 } from "./chat-status-region";
-import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
+import { loadMemoryConfigForCharacters, incrementEventCounter } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
@@ -329,7 +329,7 @@ async function buildGroupChatPromptMessages(
         : baseAppTags;
     const isOfflineMode = activeAppTags.includes("offline");
 
-    const memConfig = loadMemoryConfig();
+    const memConfig = loadMemoryConfigForCharacters(participantIds);
     const allWorldBooks = loadWorldBooks();
 
     const now = new Date();
@@ -396,6 +396,7 @@ async function buildGroupChatPromptMessages(
         excludeGroupSessionId: isOfflineMode ? undefined : session.id,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         includeNativeToolHistory: usesNativeActions,
+        preserveHistory: isOfflineMode && session.offlineHistoryMode !== "summary",
         promptTimestampOptions: groupPromptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(

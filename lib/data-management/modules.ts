@@ -183,7 +183,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
       {
         type: "kv",
         label: "记忆配置与计数",
-        keys: ["ai_phone_memory_config_v1"],
+        keys: ["ai_phone_memory_config_v1", "ai_phone_pending_memory_writes_v1"],
         prefixes: [
           "ai_phone_mem_evt_count_",
           "ai_phone_mem_last_sum_",
@@ -224,6 +224,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_character_world_layout_v1",
           "ai_phone_xiaohongshu_state_v1",
           "ai_phone_friend_requests_v1",
+          "ai_phone_friend_request_max_rounds_v1",
         ],
         prefixes: ["checkphone:xiaohongshu:readThreads", "xiaohongshu_events_", "ai_phone_xiaohongshu_events_"],
       },
@@ -334,6 +335,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_custom_app_tasks_v1",
           "ai_phone_custom_app_world_activations_v1",
           "ai_phone_custom_app_suggestions_v1",
+          "ai_phone_wardrobe_week_outfit_markers_v1",
           "ai_phone_reality_bridge_rules_v1",
           "ai_phone_reality_bridge_feed_v1",
           "ai_phone_reality_bridge_settings_v1",

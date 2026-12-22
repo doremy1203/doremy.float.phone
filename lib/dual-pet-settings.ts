@@ -6,6 +6,12 @@ import { DEFAULT_PET_APPEARANCE, type PetAppearance } from "@/lib/dual-pet-avata
 export type PetParts = { hair: string; features: string; clothing: string; accessory: string };
 export type PetColors = { skin: string; hair: string; eyes: string; outfitMain: string; outfitSecondary: string; outfitAccent: string; outfitExtra: string; hairAccessory: string; prop: string };
 export type PetPalette = "a" | "b";
+/** 一个角色小人的完整外观预设：各部位款式 + 全部颜色 + 程序化外观参数。 */
+export type PetLookPreset = {
+  parts: PetParts;
+  colors: PetColors;
+  appearance: PetAppearance;
+};
 export type DualPetSettings = {
   enabled: boolean; scale: number; opacity: number; showAffection: boolean; collapseActionEnabled: boolean;
   interactionPosition: "auto" | "top" | "bottom"; userLabel: string; roleLabel: string;
@@ -14,6 +20,10 @@ export type DualPetSettings = {
   userAppearance: PetAppearance; roleAppearance: PetAppearance; userAvatarRef?: string; roleAvatarRef?: string;
   userParts: PetParts; roleParts: PetParts; userPalette: PetPalette; rolePalette: PetPalette;
   userColors: PetColors; roleColors: PetColors;
+  /** 每个角色独立的外观预设；未配置的角色使用上面的 roleParts/roleColors/roleAppearance 作为默认形象。 */
+  rolePresets: Record<string, PetLookPreset>;
+  /** 衣服的四个颜色跟着互动衣橱里的今日穿搭换；没有穿搭的日子用手动设的颜色。 */
+  followWardrobeOutfit: boolean;
   allowAutonomousInteractions: boolean; interactionFrequency: "low" | "normal" | "high";
   /** Maximum real interactions before an AI chat reaction is guaranteed. */
   interactionAiReplyEvery: 4 | 6 | 8 | 10 | 12 | 16 | 20;
@@ -65,7 +75,7 @@ export const DEFAULT_DUAL_PET_SETTINGS: DualPetSettings = {
   roleAppearance: { ...DEFAULT_PET_APPEARANCE, hair: "long", hairColor: "#2f3548", top: "shirt", topColor: "#8da88b" },
   userParts: { ...DEFAULT_USER_PARTS }, roleParts: { ...DEFAULT_ROLE_PARTS },
   userPalette: "a", rolePalette: "a",
-  userColors: { ...DEFAULT_USER_COLORS }, roleColors: { ...DEFAULT_ROLE_COLORS },
+  userColors: { ...DEFAULT_USER_COLORS }, roleColors: { ...DEFAULT_ROLE_COLORS }, rolePresets: {}, followWardrobeOutfit: true,
   allowAutonomousInteractions: true, interactionFrequency: "normal", interactionAiReplyEvery: 8, followWhileHolding: false,
   kissRoleVariant: "03", kissUserVariant: "02",
   roleCharacterId: "", moodStateNames: "心情值,心情,好感度",
@@ -121,6 +131,24 @@ function normalizeColors(value: unknown, fallback: PetColors, legacyHair?: unkno
   if (!input.hair && typeof legacyHair === "string" && /^#[0-9a-f]{6}$/i.test(legacyHair)) result.hair = legacyHair;
   return result;
 }
+function normalizeRolePresets(
+  value: unknown,
+  fallback: { parts: PetParts; colors: PetColors; appearance: PetAppearance },
+): Record<string, PetLookPreset> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result: Record<string, PetLookPreset> = {};
+  for (const [characterId, raw] of Object.entries(value as Record<string, unknown>)) {
+    const id = characterId.trim().slice(0, 100);
+    if (!id || !raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    result[id] = {
+      parts: normalizeParts(item.parts, fallback.parts),
+      colors: normalizeColors(item.colors, fallback.colors),
+      appearance: normalizeAppearance(item.appearance, fallback.appearance),
+    };
+  }
+  return result;
+}
 export function loadDualPetSettings(): DualPetSettings {
   if (typeof window === "undefined") return DEFAULT_DUAL_PET_SETTINGS;
   try {
@@ -169,6 +197,7 @@ export function loadDualPetSettings(): DualPetSettings {
       collapseActionEnabled: value.collapseActionEnabled !== false,
       userColors: normalizeColors(value.userColors, DEFAULT_DUAL_PET_SETTINGS.userColors, (value as Record<string, unknown>).userHairColor),
       roleColors: normalizeColors(value.roleColors, DEFAULT_DUAL_PET_SETTINGS.roleColors, (value as Record<string, unknown>).roleHairColor),
+      followWardrobeOutfit: value.followWardrobeOutfit !== false,
       interactionPosition: ["auto","top","bottom"].includes(String(value.interactionPosition)) ? value.interactionPosition as DualPetSettings["interactionPosition"] : "auto",
       userTapAction: ["float","message","screenshot"].includes(String(value.userTapAction)) ? value.userTapAction as DualPetSettings["userTapAction"] : "message",
       scale: Math.max(.75,Math.min(1.35,Number(value.scale)||1)), opacity: Math.max(.35,Math.min(1,Number(value.opacity)||1)),
@@ -178,6 +207,11 @@ export function loadDualPetSettings(): DualPetSettings {
       kissRoleVariant: ["01","02","03"].includes(String(value.kissRoleVariant)) ? value.kissRoleVariant as DualPetSettings["kissRoleVariant"] : "03",
       kissUserVariant: ["01","02","03"].includes(String(value.kissUserVariant)) ? value.kissUserVariant as DualPetSettings["kissUserVariant"] : "02",
       roleCharacterId: typeof value.roleCharacterId === "string" ? value.roleCharacterId.slice(0, 80) : "",
+      rolePresets: normalizeRolePresets((value as Record<string, unknown>).rolePresets, {
+        parts: DEFAULT_DUAL_PET_SETTINGS.roleParts,
+        colors: DEFAULT_DUAL_PET_SETTINGS.roleColors,
+        appearance: DEFAULT_DUAL_PET_SETTINGS.roleAppearance,
+      }),
       moodStateNames: typeof value.moodStateNames === "string" ? value.moodStateNames.slice(0, 80) : DEFAULT_DUAL_PET_SETTINGS.moodStateNames,
       recordInteractions: value.recordInteractions !== false,
       lineAiHint: typeof value.lineAiHint === "string" ? value.lineAiHint.slice(0, 500) : "",
@@ -221,6 +255,21 @@ export function loadDualPetSettings(): DualPetSettings {
         kvSet(KEY, JSON.stringify(result));
       }
     }
+    // Presets fall back to the normalized global role look (including migrated defaults).
+    result.rolePresets = normalizeRolePresets((value as Record<string, unknown>).rolePresets, {
+      parts: result.roleParts,
+      colors: result.roleColors,
+      appearance: result.roleAppearance,
+    });
+    // First migration: the currently bound character keeps the look that was on screen.
+    if (!(value as Record<string, unknown>).rolePresets && result.roleCharacterId) {
+      result.rolePresets[result.roleCharacterId] = {
+        parts: { ...result.roleParts },
+        colors: { ...result.roleColors },
+        appearance: { ...result.roleAppearance },
+      };
+      kvSet(KEY, JSON.stringify(result));
+    }
     return result;
   } catch { return DEFAULT_DUAL_PET_SETTINGS; }
 }
@@ -234,6 +283,12 @@ export function saveDualPetSettings(settings: DualPetSettings): DualPetSettings 
     rolePalette: "a",
     userColors: normalizeColors(settings.userColors, DEFAULT_DUAL_PET_SETTINGS.userColors),
     roleColors: normalizeColors(settings.roleColors, DEFAULT_DUAL_PET_SETTINGS.roleColors),
+    rolePresets: normalizeRolePresets(settings.rolePresets, {
+      parts: normalizeParts(settings.roleParts, DEFAULT_DUAL_PET_SETTINGS.roleParts),
+      colors: normalizeColors(settings.roleColors, DEFAULT_DUAL_PET_SETTINGS.roleColors),
+      appearance: normalizeAppearance(settings.roleAppearance, DEFAULT_DUAL_PET_SETTINGS.roleAppearance),
+    }),
+    followWardrobeOutfit: settings.followWardrobeOutfit !== false,
     kissRoleVariant: ["01","02","03"].includes(settings.kissRoleVariant) ? settings.kissRoleVariant : "03",
     kissUserVariant: ["01","02","03"].includes(settings.kissUserVariant) ? settings.kissUserVariant : "02",
     roleCharacterId: typeof settings.roleCharacterId === "string" ? settings.roleCharacterId.slice(0, 80) : "",
@@ -246,6 +301,32 @@ export function saveDualPetSettings(settings: DualPetSettings): DualPetSettings 
     customColorSwatches: Array.isArray(settings.customColorSwatches) ? [...new Set(settings.customColorSwatches.filter(value => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value)))].slice(0, 48) : [] };
   if (typeof window !== "undefined") { kvSet(KEY,JSON.stringify(next)); window.dispatchEvent(new CustomEvent("dual-pet-settings-updated")); }
   return next;
+}
+/** Resolve a character's complete look; unconfigured characters inherit the global role look. */
+export function resolveRoleLook(settings: DualPetSettings, characterId?: string | null): PetLookPreset {
+  const preset = characterId ? settings.rolePresets?.[characterId] : undefined;
+  return {
+    parts: normalizeParts(preset?.parts, settings.roleParts),
+    colors: normalizeColors(preset?.colors, settings.roleColors),
+    appearance: normalizeAppearance(preset?.appearance, settings.roleAppearance),
+  };
+}
+/** Return the settings patch that writes a character's (or default) role look. */
+export function patchRoleLook(settings: DualPetSettings, characterId: string | null | undefined, patch: Partial<PetLookPreset>): Partial<DualPetSettings> {
+  if (!characterId || characterId === "__default__") {
+    return {
+      ...(patch.parts ? { roleParts: { ...settings.roleParts, ...patch.parts } } : {}),
+      ...(patch.colors ? { roleColors: { ...settings.roleColors, ...patch.colors } } : {}),
+      ...(patch.appearance ? { roleAppearance: { ...settings.roleAppearance, ...patch.appearance } } : {}),
+    };
+  }
+  const current = resolveRoleLook(settings, characterId);
+  const next: PetLookPreset = {
+    parts: { ...current.parts, ...(patch.parts ?? {}) },
+    colors: { ...current.colors, ...(patch.colors ?? {}) },
+    appearance: { ...current.appearance, ...(patch.appearance ?? {}) },
+  };
+  return { rolePresets: { ...settings.rolePresets, [characterId]: next } };
 }
 export function subscribeDualPetSettings(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};

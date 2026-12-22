@@ -1452,7 +1452,15 @@ export async function generateCustomAppImage(app: InstalledCustomApp, record: Re
   const description = cleanText(record.prompt ?? record.description, 4000);
   if (!description) throw new Error("ai.generateImage 需要 prompt。");
   const characterId = cleanText(record.characterId, 160) || undefined;
+  // 多人画面（我和角色、情侣装、多角色合影）：APP 可以直接给出镜名单，用户本人用保留 ID "__user__"。
+  // 只传 characterId 时只能带上一个角色的参考图。
+  const participantIds = Array.isArray(record.participantIds)
+    ? record.participantIds.map(id => cleanText(id, 160)).filter((id, index, ids): id is string => Boolean(id) && ids.indexOf(id) === index).slice(0, 16)
+    : [];
+  const strictParticipants = participantIds.length > 0 && record.strictParticipants === true;
   const useReferenceImage = record.useReferenceImage === true;
+  // 画的就是指定搭配的图（衣橱的试穿图 / OOTD 图）不能被「今日着装」盖掉。
+  const outfitMode = record.outfitMode === "off" ? ("off" as const) : undefined;
   const timeoutMs = optionalCustomAppTimeoutMs(record.timeoutMs);
   updateCustomAppImageJob(app.id, 1);
   try {
@@ -1460,6 +1468,8 @@ export async function generateCustomAppImage(app: InstalledCustomApp, record: Re
       generateImageFromConfiguredApi({
         description,
         characterId,
+        ...(participantIds.length ? { participantIds, strictParticipants } : {}),
+        outfitMode,
         appId: `custom_app:${app.id}`,
         useReferenceImage,
         signal,
@@ -2249,7 +2259,7 @@ export async function readCustomAppCoreMemory(record: Record<string, unknown>): 
 }> {
   const characterId = cleanText(record.characterId, 160);
   if (!characterId) throw new Error("memory.readCore 缺少 characterId。");
-  const entries = await retrieveCoreMemoriesForPrompt(characterId, loadMemoryConfig());
+  const entries = await retrieveCoreMemoriesForPrompt(characterId, loadMemoryConfig(characterId));
   return {
     text: formatCoreMemories(entries),
     entries: entries.map(serializeMemoryEntry),
@@ -2265,7 +2275,7 @@ export async function readCustomAppLongTermMemory(record: Record<string, unknown
   const query = cleanText(record.query ?? record.context, 2000);
   const limit = Math.max(1, Math.min(200, Number(record.limit ?? 50) || 50));
   const entries = query
-    ? await retrieveMemoriesForPrompt(characterId, query, loadMemoryConfig())
+    ? await retrieveMemoriesForPrompt(characterId, query, loadMemoryConfig(characterId))
     : (await loadMemoryEntriesByType(characterId, "long_term"))
       .sort((a, b) => String(b.updatedAt ?? b.createdAt).localeCompare(String(a.updatedAt ?? a.createdAt)))
       .slice(0, limit);

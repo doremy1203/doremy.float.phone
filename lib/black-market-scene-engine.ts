@@ -126,7 +126,7 @@ async function buildScenePromptMessages(session: BlackMarketSceneSession, templa
   const userIdentity = resolveUserIdentity(session.characterId, BLACK_MARKET_BINDING_APP_ID);
   const userName = session.userName || userIdentity?.name || "用户";
   const history = session.messages.map(message => toChatHistoryMessage(session, message));
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(session.characterId);
   const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(session.characterId, BLACK_MARKET_PROMPT_APP_ID, {
     userName,
     history,

@@ -34,11 +34,16 @@ export function buildLifePresenceContext(characterId: string): string {
   if (!schedule && !actor && !scene) return "";
   const activity = actor?.activity || schedule?.title || "暂时没有记录当前活动";
   const scheduledSleeping = /睡眠|睡觉|入睡|午休|休息/.test(activity) || /睡眠|睡觉|入睡|午休/.test(schedule?.title || "");
-  const storedAwakeUntil = actor?.onlineChatAwakeUntil ? Date.parse(actor.onlineChatAwakeUntil) : Number.NaN;
-  const storedAwakeGraceActive = Number.isFinite(storedAwakeUntil) && storedAwakeUntil > now.getTime();
+  const onlineAwakeUntil = actor?.onlineChatAwakeUntil ? Date.parse(actor.onlineChatAwakeUntil) : Number.NaN;
+  const sceneAwakeUntil = actor?.sceneAwakeUntil ? Date.parse(actor.sceneAwakeUntil) : Number.NaN;
+  const storedAwakeUntil = Math.max(
+    Number.isFinite(onlineAwakeUntil) ? onlineAwakeUntil : 0,
+    Number.isFinite(sceneAwakeUntil) ? sceneAwakeUntil : 0,
+  );
+  const storedAwakeGraceActive = storedAwakeUntil > now.getTime();
   const wakeForThisReply = scheduledSleeping && state.settings.allowOnlineChatDuringSleep && !storedAwakeGraceActive;
-  const awakeGraceActive = state.settings.allowOnlineChatDuringSleep && (storedAwakeGraceActive || wakeForThisReply);
-  const displayActivity = awakeGraceActive ? "被线上消息唤醒，暂时保持清醒" : activity;
+  const awakeGraceActive = storedAwakeGraceActive || (state.settings.allowOnlineChatDuringSleep && wakeForThisReply);
+  const displayActivity = awakeGraceActive ? "被消息唤醒，暂时保持清醒" : activity;
   const sleeping = scheduledSleeping && !awakeGraceActive;
   // Inject only the remaining entries for this local calendar day. The current
   // slot is already described above, so exclude it to avoid duplicate context.

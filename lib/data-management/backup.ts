@@ -556,6 +556,15 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
       total.overwritten += result.overwritten;
       total.errors.push(...result.errors);
     }
+    // 聊天库导入后立刻刷新内存缓存，避免导入后的旧缓存写回把会话/联系人覆盖掉。
+    if (modulePayload.moduleId === "chat") {
+      try {
+        const { rehydrateChatStorageFromDb } = await import("../chat-storage");
+        await rehydrateChatStorageFromDb();
+      } catch (error) {
+        console.warn("[Backup] rehydrate chat storage failed", error);
+      }
+    }
   }
 
   if (invalidMedia.size > 0) {

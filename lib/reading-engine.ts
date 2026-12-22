@@ -95,16 +95,18 @@ async function resolveReadingInput(
         ? identities.find(i => i.id === userIdentityId) || identities[0]
         : identities[0] || null;
 
-    // Memory
-    const memConfig = loadMemoryConfig();
-    const coreMemories = await retrieveCoreMemoriesForPrompt(characterId, memConfig);
-    const longTermMemories = await retrieveMemoriesForPrompt(characterId, options.bookTitle, memConfig);
-
-    // Short-term context
-    const { recentBlocks, truncatedHistory, unifiedRecentItems } = prepareShortTermContext(characterId, "chat", {
+    // Short-term context：阅读有自己的 history，不能按 chat 的“当前线上私聊历史已包含”
+    // 逻辑把线上/线下聊天从时间线里跳过；同时把它作为长期记忆检索的当前上下文。
+    const { recentBlocks, truncatedHistory, unifiedRecentItems, wbActivationContext: readingActivationContext } = prepareShortTermContext(characterId, "reading", {
         history: options.history,
         userName: userIdentity?.name ?? "用户",
     });
+
+    // Memory
+    const memConfig = loadMemoryConfig(characterId);
+    const longTermQuery = [options.bookTitle, options.chapterTitle, options.chapterContent, readingActivationContext].filter(Boolean).join("\n");
+    const coreMemories = await retrieveCoreMemoriesForPrompt(characterId, memConfig);
+    const longTermMemories = await retrieveMemoriesForPrompt(characterId, longTermQuery, memConfig);
     const readingConfig = loadReadingInteractionConfig();
 
     const input: AssemblerInput = {

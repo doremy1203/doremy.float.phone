@@ -1906,6 +1906,20 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     return () => { cancelled = true; };
   }, []);
 
+  // 内置「互动衣橱」：首次启动自动装好并摆到桌面；之后只在新版本时更新代码，数据不动。
+  // 入口 HTML 约 500KB，放在动态 import 里，不进桌面壳的主 bundle。
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateKvDb()
+      .then(async () => {
+        const { ensureInteractiveWardrobeInstalled } = await import("@/lib/builtin-apps/wardrobe-builtin");
+        return ensureInteractiveWardrobeInstalled();
+      })
+      .catch(() => { /* 装不上不影响桌面使用；下次启动会再试。 */ })
+      .finally(() => { void cancelled; });
+    return () => { cancelled = true; };
+  }, []);
+
   // 其他模块（如工坊 agent 装应用）请求把已安装应用的图标摆上桌面
   const handleInstallCustomAppToDesktopRef = useRef<((app: InstalledCustomApp) => void) | null>(null);
   const handleThemeDesktopChangeRef = useRef<((next: { widgets: WidgetInstance[]; iconLayout: DesktopLayout; dock?: DesktopIconId[]; folders?: DesktopFolderMap }) => void) | null>(null);

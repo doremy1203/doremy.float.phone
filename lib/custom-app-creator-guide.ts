@@ -551,6 +551,8 @@ const CUSTOM_APP_CREATOR_GUIDE_LINES = [
   "```",
   "",
   "* `prompt`：生图描述，必填。`characterId` + `useReferenceImage: true` 时会带上该角色在宿主设置里配置的参考图，让画面里的人物更贴近角色形象；不传 `useReferenceImage` 或角色没配参考图则按纯文字描述生成。",
+  "* 多人画面（我和角色、多角色合影）传 `participantIds`：出镜人的数组，角色填 id，用户本人用保留 ID `\"__user__\"`；再加 `strictParticipants: true` 就严格按这份名单出镜，并把每个人的参考图都带上。只传 `characterId` 只能带一个角色的参考图。",
+  "* 画面画的就是一套指定搭配时（换装 / 试穿类 APP）传 `outfitMode: \"off\"`，宿主不会再给画面里的人套上「互动衣橱」的今日着装；不传时默认会套（描述里明确写了睡衣、泳装这类特殊穿着的除外）。",
   "* 返回 `{ ok, dataUrl, mimeType, prompt, revisedPrompt?, usedReferenceImage }`，`dataUrl` 可直接用于 `<img src>`。",
   "* **要长期保存生成的图片时，用 `media.put` 换成引用再存 db**（见 5.10），不要把 `dataUrl` 原样塞进 `db.create/update`——几张图就是几 MB，会把存档拖得又慢又容易崩。",
   "* 用户没有在宿主设置里配置/启用生图 API 时会抛错，请 `try/catch` 并提示用户先去设置里配置，不要假设一定能生图成功。",

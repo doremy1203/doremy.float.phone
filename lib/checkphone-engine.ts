@@ -125,7 +125,7 @@ async function buildCheckPhoneManifestMessages(
 
   const userIdentity = resolveUserIdentity(characterId, "checkphone");
   const settings = loadCheckPhoneSettings();
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(characterId);
   const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "checkphone", {
     userName: userIdentity?.name ?? "用户",
     history: [],
@@ -1182,7 +1182,7 @@ async function buildCheckPhoneAppMessages(
 
   const userIdentity = resolveUserIdentity(characterId, "checkphone");
   const settings = loadCheckPhoneSettings();
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(characterId);
   const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "checkphone", {
     userName: userIdentity?.name ?? "用户",
     history: [],

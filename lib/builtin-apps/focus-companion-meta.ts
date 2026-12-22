@@ -171,7 +171,7 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
         {
           "id": "focus-stats",
           "name": "查我的专注情况",
-          "description": "查询用户最近的专注记录：今日/本周专注分钟数、次数、考核通过率、最有效率的时段、违规次数、连续打卡与当前专注币。用户问你「我这两天学得怎么样」「我最近专注多少」时调用。",
+          "description": "查询用户最近的专注记录：今日/本周专注分钟数、次数、考核通过率、最有效率的时段、违规次数、连续打卡与当前专注币。用户问你「我这两天学得怎么样」「我最近专注多少」时调用。返回里还带当前生效中的应用通行证（应用名与剩余分钟），用户问「现在放行了什么」时也用它。",
           "parameterSchema": {
             "type": "object",
             "properties": {
@@ -304,6 +304,52 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
           "handler": "focusUnlock"
         },
         {
+          "id": "pass-issue",
+          "name": "签发通行证",
+          "description": "专注/看守锁期间，用户在聊天里向你请求临时用某个手机应用、你愿意放行时调用。app 填手机上的应用名（如「小红书」）；minutes 填允许的分钟数（1–30，默认 15）。签发后该应用在时长内不被看守锁拦截，到期自动收回；同一应用再次签发等于延长。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {
+              "app": {
+                "type": "string",
+                "description": "手机上的应用名，例如 小红书"
+              },
+              "minutes": {
+                "type": "integer",
+                "description": "放行分钟数，1–30，默认 15"
+              },
+              "reason": {
+                "type": "string",
+                "description": "一句放行理由，会写进记录"
+              }
+            },
+            "required": [
+              "app"
+            ]
+          },
+          "visibility": "shared",
+          "handler": "focusPassIssue"
+        },
+        {
+          "id": "pass-revoke",
+          "name": "作废通行证",
+          "description": "收回一张生效中的应用通行证：用户用完了、超时没回来、或你不再同意时调用。app 填通行证对应的应用名。作废后看守锁立即恢复拦截该应用。",
+          "parameterSchema": {
+            "type": "object",
+            "properties": {
+              "app": {
+                "type": "string",
+                "description": "通行证对应的应用名"
+              }
+            },
+            "required": [
+              "app"
+            ]
+          },
+          "visibility": "shared",
+          "handler": "focusPassRevoke"
+        },
+        {
           "id": "pass-verdict",
           "name": "判定通行证查岗",
           "description": "当角色收到白名单通行证查岗的屏幕截图后调用：判断用户是在学习/查资料还是在玩。合规传 verdict=pass；违规、用户拒绝给看或超时未交传 verdict=violation。app 传通行证对应的应用名（如 DeepSeek）。会立即更新通行证状态和信任分：pass +2，violation 收回通行证并 -10。",
@@ -371,7 +417,7 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
       {
         "id": "focus-stats",
         "name": "查我的专注情况",
-        "description": "查询用户最近的专注记录：今日/本周专注分钟数、次数、考核通过率、最有效率的时段、违规次数、连续打卡与当前专注币。用户问你「我这两天学得怎么样」「我最近专注多少」时调用。",
+        "description": "查询用户最近的专注记录：今日/本周专注分钟数、次数、考核通过率、最有效率的时段、违规次数、连续打卡与当前专注币。用户问你「我这两天学得怎么样」「我最近专注多少」时调用。返回里还带当前生效中的应用通行证（应用名与剩余分钟），用户问「现在放行了什么」时也用它。",
         "parameterSchema": {
           "type": "object",
           "properties": {
@@ -507,6 +553,52 @@ export const FOCUS_COMPANION_MANIFEST: InstalledCustomApp["manifest"] =
         },
         "visibility": "shared",
         "handler": "focusUnlock"
+      },
+      {
+        "id": "pass-issue",
+        "name": "签发通行证",
+        "description": "专注/看守锁期间，用户在聊天里向你请求临时用某个手机应用、你愿意放行时调用。app 填手机上的应用名（如「小红书」）；minutes 填允许的分钟数（1–30，默认 15）。签发后该应用在时长内不被看守锁拦截，到期自动收回；同一应用再次签发等于延长。",
+        "parameterSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "手机上的应用名，例如 小红书"
+            },
+            "minutes": {
+              "type": "integer",
+              "description": "放行分钟数，1–30，默认 15"
+            },
+            "reason": {
+              "type": "string",
+              "description": "一句放行理由，会写进记录"
+            }
+          },
+          "required": [
+            "app"
+          ]
+        },
+        "visibility": "shared",
+        "handler": "focusPassIssue"
+      },
+      {
+        "id": "pass-revoke",
+        "name": "作废通行证",
+        "description": "收回一张生效中的应用通行证：用户用完了、超时没回来、或你不再同意时调用。app 填通行证对应的应用名。作废后看守锁立即恢复拦截该应用。",
+        "parameterSchema": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "description": "通行证对应的应用名"
+            }
+          },
+          "required": [
+            "app"
+          ]
+        },
+        "visibility": "shared",
+        "handler": "focusPassRevoke"
       },
       {
         "id": "pass-verdict",

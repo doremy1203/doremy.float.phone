@@ -11,7 +11,7 @@ import {
 } from "@heroicons/react/24/solid";
 import { Avatar } from "@/components/ui/primitives";
 import type { Character } from "@/lib/character-types";
-import { DEFAULT_STORY_MEMORY_SETTINGS, resolveStoryMemorySettings, type StoryGroup, type StorySession, type StoryMemorySettings } from "@/lib/story-storage";
+import { DEFAULT_STORY_MEMORY_SETTINGS, resolveStoryMemorySettings, resolveStoryParticipantMemorySettings, type StoryGroup, type StorySession, type StoryMemorySettings, type StoryParticipantMemorySettings } from "@/lib/story-storage";
 import { fileToUserAvatarDataUrl } from "@/lib/user-avatar-image";
 
 export type StoryBranchCreateInput = {
@@ -127,6 +127,9 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
       ...memorySettingsDraft,
       readableBranchIds: [...memorySettingsDraft.readableBranchIds],
       sharedMemoryTypes: [...memorySettingsDraft.sharedMemoryTypes],
+      participantMemory: Object.fromEntries(
+        Object.entries(memorySettingsDraft.participantMemory || {}).map(([characterId, value]) => [characterId, { ...value }]),
+      ),
     };
     if (editingMemorySessionId) {
       props.onSessionUpdate(editingMemorySessionId, { branchName: name, memorySettings });
@@ -393,6 +396,66 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
             <header><strong>{editingMemorySessionId ? "分线记忆设置" : "增加分线"}</strong><button type="button" onClick={() => { setBranchModalOpen(false); setEditingMemorySessionId(null); }}><XMarkIcon width={16} /></button></header>
             <label className="story-settings-field"><span>分线名称</span><input autoFocus value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后" /></label>
             <p className="story-settings-note">下面每个开关独立生效。关闭读取不会清空本分线聊天历史；关闭写入只影响之后产生的新记忆，不删除旧数据。</p>
+            <div className="story-memory-branch-picker">
+              <strong>每个角色注入哪些记忆 / 注入多少</strong>
+              <small>多人剧情注入会变多：请为每个参与角色单独选择注入内容与条数上限。条数填 0 表示不限制（仍受该角色绑定的记忆截断值约束）；未单独配置的角色沿用上方分线默认开关。</small>
+              {activeOwnerCharacters.map((character) => {
+                const participantSettings = resolveStoryParticipantMemorySettings(memorySettingsDraft, character.id);
+                const patchParticipant = (patch: Partial<StoryParticipantMemorySettings>) => {
+                  setMemorySettingsDraft((current) => ({
+                    ...current,
+                    participantMemory: {
+                      ...(current.participantMemory || {}),
+                      [character.id]: { ...resolveStoryParticipantMemorySettings(current, character.id), ...patch },
+                    },
+                  }));
+                };
+                return (
+                  <div key={character.id} style={{ display: "grid", gap: 7, padding: "9px 10px", border: "1px solid var(--c-border, #e5dce6)", borderRadius: 12, marginTop: 6 }}>
+                    <strong>{character.name}</strong>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "5px 10px" }}>
+                      {([
+                        ["injectShortTerm", "公共短期时间线"],
+                        ["injectOtherApps", "其他 APP 近期事件"],
+                        ["injectLongTerm", "长期记忆"],
+                        ["injectCore", "核心记忆"],
+                      ] as const).map(([key, label]) => (
+                        <label key={key} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            checked={participantSettings[key]}
+                            onChange={(event) => patchParticipant({ [key]: event.target.checked } as Partial<StoryParticipantMemorySettings>)}
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
+                      {([
+                        ["shortTermLimit", "短期最多条数"],
+                        ["longTermLimit", "长期最多条数"],
+                        ["coreLimit", "核心最多条数"],
+                      ] as const).map(([key, label]) => (
+                        <label key={key} style={{ display: "grid", gap: 3, fontSize: 11 }}>
+                          <span>{label}（0=不限）</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={200}
+                            value={participantSettings[key]}
+                            onChange={(event) => {
+                              const value = Math.max(0, Math.min(200, Math.round(Number(event.target.value) || 0)));
+                              patchParticipant({ [key]: value } as Partial<StoryParticipantMemorySettings>);
+                            }}
+                            style={{ padding: "5px 7px", borderRadius: 8, border: "1px solid var(--c-border, #ddd)", background: "var(--c-surface, #fff)", color: "inherit" }}
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
             <div className="story-memory-settings-list">
               {([
                 ["readCoreMemory", "读取角色核心记忆", "允许读取角色核心设定/记忆。"],
@@ -425,20 +488,14 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
                 </label>
               ))}
               <strong>允许共享的记忆类型</strong>
-              {([
-                ["branch", "本分线摘要"],
-                ["public_short_term", "公共短期记忆"],
-                ["long_term", "长期记忆"],
-                ["core", "核心记忆"],
-              ] as const).map(([key, title]) => (
-                <label key={key}>
-                  <input type="checkbox" checked={memorySettingsDraft.sharedMemoryTypes.includes(key)} onChange={(event) => setMemorySettingsDraft((current) => ({
-                    ...current,
-                    sharedMemoryTypes: event.target.checked ? [...new Set([...current.sharedMemoryTypes, key])] : current.sharedMemoryTypes.filter((item) => item !== key),
-                  }))} />
-                  <span>{title}</span>
-                </label>
-              ))}
+              <small>公共短期时间线、长期记忆和核心记忆统一走项目记忆系统，按注入开关和条数限制读取；这里只为「未写入公共短期时间轴」的分线保留单独的摘要共享。</small>
+              <label>
+                <input type="checkbox" checked={memorySettingsDraft.sharedMemoryTypes.includes("branch")} onChange={(event) => setMemorySettingsDraft((current) => ({
+                  ...current,
+                  sharedMemoryTypes: event.target.checked ? Array.from(new Set([...current.sharedMemoryTypes, "branch" as const])) : current.sharedMemoryTypes.filter((item) => item !== "branch"),
+                }))} />
+                <span>未入轴分线摘要</span>
+              </label>
             </div>
             <footer><button type="button" onClick={() => { setBranchModalOpen(false); setEditingMemorySessionId(null); }}>取消</button><button type="button" className="story-settings-primary" disabled={!branchName.trim()} onClick={createBranch}>{editingMemorySessionId ? "保存设置" : "创建分线"}</button></footer>
           </section>

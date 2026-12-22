@@ -142,7 +142,7 @@ async function buildVnPromptMessages(
 
   const userIdentity = resolveUserIdentity(characterId, "vn");
   const historyMessages = history.map(toHistoryMessage);
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(characterId);
   const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(
     characterId,
     "vn",
@@ -223,7 +223,7 @@ export async function summarizeVnChapter(
   const charName = character?.name ?? "角色";
   const userIdentity = resolveUserIdentity(characterId, "vn");
   const userName = userIdentity?.name ?? "用户";
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(characterId);
   const customPrompt = memConfig.vnSummaryPrompt?.trim() || DEFAULT_VN_SUMMARY_PROMPT;
   const resolvedPrompt = customPrompt
     .replace(/\{\{char(?:Name)?\}\}/g, charName)

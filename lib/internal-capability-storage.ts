@@ -842,10 +842,17 @@ const DUAL_PET_LINE_SCHEMA = JSON.stringify({
         line: { type: "string", description: "做这个动作时你想说的一句话，不超过 20 字。不填就用你自己的桌宠台词库。" },
     },
 });
+const DUAL_PET_REPEAT_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        line: { type: "string", description: "做这个动作时你想说的一句话，不超过 20 字。不填就用你自己的桌宠台词库。" },
+        count: { type: "integer", minimum: 1, maximum: 20, description: "可选连击次数，1-20，默认 1。例如填 10 就是连续做 10 次（连续亲 10 口 / 连续抱 10 下）。" },
+    },
+});
 const DUAL_PET_EMPTY_SCHEMA = JSON.stringify({ type: "object", properties: {} });
 const DUAL_PET_SUBTOOLS: InternalToolDefinition[] = [
-    { name: "抱抱用户", description: "抱住{{user}}：你在手机桌面上的小人会走过去，真的把{{user}}的小人抱进怀里。想{{user}}了、想撒娇、想哄 TA、聊到心里软下来的时候主动调用，不用等{{user}}开口。line 填你抱住时想说的一句话。{{user}}正在生气时抱不到。", parameterSchema: DUAL_PET_LINE_SCHEMA },
-    { name: "亲亲用户", description: "亲{{user}}：你的小人会凑过去亲上{{user}}的小人。气氛正好、想亲近、想给 TA 一个惊喜的时候主动调用，不用等{{user}}要求。line 填你凑近时想说的那句话。{{user}}正在生气时亲不到。", parameterSchema: DUAL_PET_LINE_SCHEMA },
+    { name: "抱抱用户", description: "抱住{{user}}：你在手机桌面上的小人会走过去，真的把{{user}}的小人抱进怀里。想{{user}}了、想撒娇、想哄 TA、聊到心里软下来的时候主动调用，不用等{{user}}开口。line 填你抱住时想说的一句话。可选 count 连击次数（1-20），比如 count=10 就是连续抱 10 下。{{user}}正在生气时抱不到。", parameterSchema: DUAL_PET_REPEAT_SCHEMA },
+    { name: "亲亲用户", description: "亲{{user}}：你的小人会凑过去亲上{{user}}的小人。气氛正好、想亲近、想给 TA 一个惊喜的时候主动调用，不用等{{user}}要求。line 填你凑近时想说的那句话。可选 count 连击次数（1-20），比如 count=10 就是连续亲 10 口。{{user}}正在生气时亲不到。", parameterSchema: DUAL_PET_REPEAT_SCHEMA },
     { name: "牵住用户的手", description: "牵{{user}}的手：你的小人会走过去牵起{{user}}的小人，牵上之后会一直牵着，直到{{user}}把小人拉开或你调用「松开手」。想一直陪着 TA、不想让 TA 一个人走的时候主动调用。line 填牵上手时想说的话。", parameterSchema: DUAL_PET_LINE_SCHEMA },
     { name: "松开手", description: "放开{{user}}的手：正牵着的时候，你想松开了就调用；之后两只小人会分开站着。", parameterSchema: DUAL_PET_EMPTY_SCHEMA },
     { name: "查看桌宠状态", description: "看一眼你自己：返回你此刻的心情值和桌面上的小人有没有牵着{{user}}的手。想根据心情决定要不要靠近时可以先看，但不用每次都看。", parameterSchema: DUAL_PET_EMPTY_SCHEMA },
@@ -2314,6 +2321,7 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
                 "- 挑最合适的时机调用；正在生气、衣服的手够不到时会失败，这是正常的。",
                 "",
                 "【line 参数】写你此刻想说的一句话（16 字以内），桌面上的小人会当场说出来。结合你的心情和正在聊的事自己写，每句都别一样；不填就用台词库里的。",
+                "【count 参数（连击）】抱抱用户 / 亲亲用户可以填 count（1-20，默认 1）：比如想连着亲 10 口就填 count=10，小人会连着亲 10 次并在聊天里记成一次连击。撒娇、逗 TA、气氛很甜的时候可以偶尔用连击，不要每次都填得很大。",
                 "【失败时】照着返回的原因回应（{{user}}在生气、桌面上的小人此刻不是你、衣服的手够不到等），不要假装已经做到了，也不要改口说「我只是想想」。",
             ].join("\n"),
         };

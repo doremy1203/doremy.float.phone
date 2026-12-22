@@ -93,7 +93,7 @@ npm run dev
 项目包含多套独立部署面，不能把一次网页部署当作全栈部署完成。
 
 1. **网页应用**：根目录 `netlify.toml` 配置 `npm run build`、`.next` 发布目录和 Netlify Next.js 插件。
-2. **自部署模式**：`.env.example` 将 `NEXT_PUBLIC_SELF_HOSTED_MODE=true` 作为自部署默认示例。请按自己的部署方式配置变量；`NEXT_PUBLIC_*` 会进入浏览器，绝不能放服务端密钥。
+2. **自部署模式**：单机模式 `NEXT_PUBLIC_SELF_HOSTED_MODE` 默认开启（不设置即 true），自部署不必再配置；要启用账号/激活码门禁需显式设为 `false`。`NEXT_PUBLIC_*` 会进入浏览器，绝不能放服务端密钥。
 3. **Supabase**：主云服务、个人推送/备份、生活日程以及独立特调服务存在不同配置边界。执行 SQL、部署 Edge Functions、设置 Cron 和 Secrets 需按具体功能文档操作；网页构建不会自动完成这些步骤。
 4. **Android APK**：`.github/workflows/android-shell.yml` 使用 Java 17、Gradle 8.11.1 构建。未配置完整 release 签名 Secrets 时，工作流只发布可安装的 debug APK；配置签名后才会构建签名 release APK。
 5. **网页与 APK 更新不同步**：纯网页逻辑随站点部署更新；Kotlin、Manifest、原生桥、原生资源或权限声明变化需要重新构建 APK。

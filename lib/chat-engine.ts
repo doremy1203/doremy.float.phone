@@ -8,6 +8,7 @@ import { maybeBuildStatusInjection } from "./perception/describe";
 import { loadCharacters } from "./character-storage";
 import { buildCharacterEconomyContext } from "./economy/character-income";
 import { buildLifePresenceContext } from "./life/life-memory-bridge";
+import { buildWardrobeOutfitContext } from "./wardrobe/character-outfits";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
 import { loadDualPetSettings } from "./dual-pet-settings";
 import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
@@ -1934,7 +1935,7 @@ export async function buildChatPromptMessages(
     const now = new Date();
     const promptTimeContext = buildCharacterTimeContext(character.timeZone, now, loadChatAppSettings().timeAware !== false);
     const promptTimestampOptions = getPromptTimestampOptionsForTimeContext(promptTimeContext);
-    const memConfig = loadMemoryConfig();
+    const memConfig = loadMemoryConfig(character.id);
     const isOfflineMode = options?.appTags?.includes("offline") === true;
     const memoCapability = getInternalCapability("memo_archive");
     const memoPromptEnabled = resolvedAppId === "chat" && !session.isGroup && !isOfflineMode
@@ -1981,6 +1982,8 @@ export async function buildChatPromptMessages(
         includeTimeline: options?.isolatedPromptContext !== true,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        // 线下“原文”模式完整保留线下历史；线上聊天等时间线事件仍按短期记忆预算注入。
+        preserveHistory: isOfflineMode && session.offlineHistoryMode !== "summary",
         promptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(
@@ -2085,6 +2088,11 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    // 当前穿搭按需注入：不依赖预设是否启用长期记忆块，也覆盖时间线里过时的换装记录。
+    if (!session.isGroup && options?.isolatedPromptContext !== true) {
+        const outfitContext = buildWardrobeOutfitContext(character.id);
+        if (outfitContext) llmMessages.push({ role: "system", content: outfitContext });
+    }
     // When the dual pet is enabled, explicitly require the status value the pet reads.
     // This remains independent of custom status-region presets, which may omit the native field.
     if (!session.isGroup && resolvedAppId === "chat") {

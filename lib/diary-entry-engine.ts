@@ -53,7 +53,7 @@ async function resolveDiaryEntryGeneration(
 
   const userIdentity = resolveUserIdentity(character.id, "diary");
   const userName = userIdentity?.name ?? "用户";
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(character.id);
   const prepared = prepareShortTermContext(character.id, "diary", { history: [] });
 
   const [memories, coreMemories] = await Promise.all([

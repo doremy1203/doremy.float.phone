@@ -217,7 +217,8 @@
 /* User-uploaded 2:1 double-pet action illustration; replaces the two sprites
    only for the duration of that action. */
 .dual-pet-custom-cg{
-  position:absolute;left:50%;bottom:0;transform:translateX(-50%);z-index:3;pointer-events:none;
+  position:absolute;left:50%;bottom:0;transform:translateX(-50%);z-index:3;pointer-events:auto;
+  touch-action:none;
   display:flex;align-items:flex-end;justify-content:center;max-width:92vw;max-height:150px;
   filter:drop-shadow(0 4px 5px #35263b26);
 }
@@ -248,6 +249,13 @@
   position:absolute;top:0;bottom:0;width:50%;padding:0;border:0;background:transparent;
   pointer-events:auto;touch-action:none;-webkit-tap-highlight-color:transparent;
 }
+.dual-pet-peck-hearts{position:absolute;left:50%;top:32%;width:0;height:0;pointer-events:none;z-index:5}
+.dual-pet-peck-hearts span{position:absolute;left:0;top:0;font-size:14px;color:#f26a9c;text-shadow:0 1px 3px #ffffffcc;animation:pet-peck-heart 0.6s ease-out infinite;opacity:0}
+.dual-pet-peck-hearts span:nth-child(1){--hx:-16px}
+.dual-pet-peck-hearts span:nth-child(2){--hx:10px;color:#ff8fb8;font-size:11px}
+.dual-pet-peck-hearts span:nth-child(3){--hx:-5px;color:#ef5b93;font-size:12px}
+.dual-pet-peck-hearts span:nth-child(4){--hx:17px;color:#f9a5c4;font-size:10px}
+@keyframes pet-peck-heart{0%{opacity:0;translate:0 0;scale:.5}20%{opacity:1}70%{opacity:.9}100%{opacity:0;translate:var(--hx,-8px) -26px;scale:1.05}}
 .dual-pet-kiss-hit.left{left:0}
 .dual-pet-kiss-hit.right{right:0}
 /* Built-in hug stage: the PSD's layers in its own bottom-to-top order (the role's

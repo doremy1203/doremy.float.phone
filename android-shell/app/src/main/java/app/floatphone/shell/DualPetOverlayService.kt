@@ -126,7 +126,7 @@ class DualPetOverlayService : Service() {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val current = runCatching { JSONObject(prefs.getString(KEY_CONFIG, "{}") ?: "{}") }.getOrDefault(JSONObject())
             val incoming = runCatching { JSONObject(json.take(1_500_000)) }.getOrNull() ?: return
-            val visualKeys = listOf("userLabel", "roleLabel", "scale", "opacity", "collapseActionEnabled", "collapsed", "userMood", "roleMood", "userBaseMood", "roleRestMood", "userMoodUntil", "roleMoodUntil", "showApology", "phase", "phaseAt", "action", "interactionPosition", "roleCharacterId", "roleAvatarData", "userAvatarData", "roleAvatarBox", "userAvatarBox", "userAppearance", "roleAppearance", "roleBodyShift", "userBodyShift", "holdingOverlap", "contactOverlap", "handHoldAllowed", "propColor", "actionCgData", "roleKissAvatar", "userKissAvatar", "hugLayers", "followWhileHolding", "moodValue", "moodUpdatedAt", "moodBand", "lines", "speech")
+            val visualKeys = listOf("userLabel", "roleLabel", "scale", "opacity", "collapseActionEnabled", "collapsed", "userMood", "roleMood", "userBaseMood", "roleRestMood", "userMoodUntil", "roleMoodUntil", "showApology", "phase", "phaseAt", "action", "interactionPosition", "roleCharacterId", "roleAvatarData", "userAvatarData", "roleAvatarBox", "userAvatarBox", "userAppearance", "roleAppearance", "roleBodyShift", "userBodyShift", "holdingOverlap", "contactOverlap", "handHoldAllowed", "propColor", "actionCgData", "roleKissAvatar", "userKissAvatar", "hugLayers", "followWhileHolding", "moodValue", "moodUpdatedAt", "moodBand", "lines", "speech", "actionPeck", "actionPeckAt", "actionPeckCycleMs")
             // Stored but never worth waking the overlay for on their own.
             // userTapAction/characterName/characterAvatar are read at tap time;
             // they must still be persisted or the whitelist drops them and the
@@ -232,6 +232,7 @@ class DualPetOverlayService : Service() {
     /** The user pet's hammer, in its own window above both pets. */
     private var hammerView: DualPetHammerView? = null
     private var customCgView: ImageView? = null
+    private var customCgData = ""
     private var kissStageView: DualPetKissStageView? = null
     private var kissTouch: View? = null
     private var hugStageView: DualPetHugStageView? = null
@@ -264,6 +265,9 @@ class DualPetOverlayService : Service() {
     private var pairOverlap = 0
     private var respacePending = false
     private var pairAnimator: ValueAnimator? = null
+    /** Pending phase-transition tasks of the current pet action. Starting another
+     *  action cancels these so an old 亲亲/爆锤 can never cut the new one short. */
+    private val actionTasks = mutableListOf<Runnable>()
     /** While a link is on screen its ends are re-glued to the hands every frame:
      *  the hands bob, and swing while the pair holds hands. */
     private val linkTicker: Runnable = object : Runnable {
@@ -310,7 +314,7 @@ class DualPetOverlayService : Service() {
         if (!editorSuppressed && (intent == null || userView == null || roleView == null)) main.post { showPets() }
         return START_STICKY
     }
-    override fun onDestroy() { running = false; main.removeCallbacks(moodTicker); removePets(); super.onDestroy() }
+    override fun onDestroy() { running = false; main.removeCallbacks(moodTicker); cancelActionTasks(); removePets(); super.onDestroy() }
 
     private fun dp(value: Float) = (value * resources.displayMetrics.density).roundToInt()
     private fun spriteSide() = dp(SPRITE_DP * scale)
@@ -390,7 +394,7 @@ class DualPetOverlayService : Service() {
         apologyView?.let { runCatching { wm.removeView(it) } }
         main.removeCallbacks(linkTicker); pairAnimator?.cancel(); pairAnimator = null
         respacePending = false; pairOverlap = 0
-        apologyView = null; speechView = null; heartView = null; hammerView = null; customCgView = null; kissStageView = null; kissTouch = null; hugStageView = null; hugTouch = null; recallOrb = null; menuView = null; menuWho = null; userComposerView = null; userComposerInput = null; userComposerImage = null
+        apologyView = null; speechView = null; heartView = null; hammerView = null; customCgView = null; customCgData = ""; kissStageView = null; kissTouch = null; hugStageView = null; hugTouch = null; recallOrb = null; menuView = null; menuWho = null; userComposerView = null; userComposerInput = null; userComposerImage = null
         userView = null; roleView = null; userParams = null; roleParams = null; userArtParams = null; roleArtParams = null
         roleMoodUntil = 0L; userMoodUntil = 0L
     }
@@ -523,13 +527,14 @@ class DualPetOverlayService : Service() {
         val position = config.optString("interactionPosition", "auto")
         val actionCg = config.optString("actionCgData", "")
         if (actionCg.startsWith("data:image/") && phase in setOf("approach", "interaction", "argument")) {
-            if (customCgView == null) { removePets(); showCustomActionCg(actionCg, position) }
+            if (customCgView == null || customCgData != actionCg) { removePets(); showCustomActionCg(actionCg, position) }
             return
         }
         val roleKiss = config.optString("roleKissAvatar", "")
         val userKiss = config.optString("userKissAvatar", "")
         if (action == "kiss" && phase in setOf("approach", "interaction") && roleKiss.startsWith("data:image/") && userKiss.startsWith("data:image/")) {
             if (kissStageView == null) { removePets(); showKissStage(roleKiss, userKiss, position) }
+            kissStageView?.setPeck(config.optBoolean("actionPeck", false), config.optLong("actionPeckAt", 0L), config.optLong("actionPeckCycleMs", 600L))
             return
         }
         // The built-in hug pose: its layers interleave, so the stage draws them
@@ -537,6 +542,7 @@ class DualPetOverlayService : Service() {
         val hugLayers = config.optJSONArray("hugLayers")
         if (action == "hug" && phase in setOf("approach", "interaction") && hugLayers != null && hugLayers.length() > 0) {
             if (hugStageView == null) { removePets(); showHugStage(hugLayers, position) }
+            hugStageView?.setPeck(config.optBoolean("actionPeck", false), config.optLong("actionPeckAt", 0L), config.optLong("actionPeckCycleMs", 600L))
             return
         }
         val wasInContact = interacting
@@ -586,15 +592,20 @@ class DualPetOverlayService : Service() {
     }
 
     private fun showKissStage(roleData: String, userData: String, position: String): Boolean {
-        val stage = DualPetKissStageView(this, roleData, userData, opacity) {
-            // Pulled far enough apart: back to the normal pets, with the role in tears.
-            val now = System.currentTimeMillis()
-            val current = readConfig().put("phase", "idle").put("action", JSONObject.NULL).put("phaseAt", now)
-                .put("roleMood", "sad").put("roleMoodUntil", now + 10000L)
-            saveConfig(current)
-            emitEvent("native", "separate")
-            main.post { refreshPets() }
-        }
+        val stage = DualPetKissStageView(
+            this, roleData, userData, opacity,
+            onSeparate = {
+                // Pulled far enough apart: back to the normal pets, with the role in tears.
+                cancelActionTasks()
+                val now = System.currentTimeMillis()
+                val current = readConfig().put("phase", "idle").put("action", JSONObject.NULL).put("phaseAt", now)
+                    .put("roleMood", "sad").put("roleMoodUntil", now + 10000L)
+                saveConfig(current)
+                emitEvent("native", "separate")
+                main.post { refreshPets() }
+            },
+            onLongPress = { x, y -> showMenu("role", x, y) },
+        )
         if (!stage.ready) return false
         val screen = resources.displayMetrics
         val size = dp(KISS_STAGE_DP * scale)
@@ -602,12 +613,18 @@ class DualPetOverlayService : Service() {
         // The drawn pair leaves ~10% empty canvas under the feet; lift the stage so they stand on the pets' line.
         val stageY = interactionStageY(size, position, 7)
         stage.stageLeft = stageX; stage.stageTop = stageY; stage.stageSide = size
-        // Full-screen and touchable: the pair can be dragged anywhere on the page, and
-        // a touchable window keeps alpha 1 (pass-through overlays are capped at 80%).
-        // The flip side is that while the stage is up a drag anywhere is a stage drag.
-        val artLp = WindowManager.LayoutParams(screen.widthPixels, screen.heightPixels, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = 0; alpha = 1f }
+        // Fixed touch box around the pair: enough room to drag one ~80dp apart before the
+        // kiss ends; the window is never resized/moved, so sprite positions never shift.
+        // Swipes starting anywhere outside this box reach the page underneath.
+        val margin = dp(90f)
+        val winX = (stageX - margin).coerceAtLeast(0)
+        val winY = (stageY - margin).coerceAtLeast(0)
+        val winW = (stageX + size + margin).coerceAtMost(screen.widthPixels) - winX
+        val winH = (stageY + size + margin).coerceAtMost(screen.heightPixels) - winY
+        stage.windowLeft = winX; stage.windowTop = winY
+        val artLp = WindowManager.LayoutParams(winW, winH, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = winX; y = winY; alpha = 1f }
         return runCatching {
             stage.setOnTouchListener { _, event -> stage.onTouchEvent(event); true }
             wm.addView(stage, artLp)
@@ -617,25 +634,36 @@ class DualPetOverlayService : Service() {
     }
 
     private fun showHugStage(layers: JSONArray, position: String): Boolean {
-        val stage = DualPetHugStageView(this, layers, opacity) {
-            // Pulled far enough apart: back to the normal pets, with the role in tears.
-            val now = System.currentTimeMillis()
-            val current = readConfig().put("phase", "idle").put("action", JSONObject.NULL).put("phaseAt", now)
-                .put("roleMood", "sad").put("roleMoodUntil", now + 10000L)
-            saveConfig(current)
-            emitEvent("native", "separate")
-            main.post { refreshPets() }
-        }
+        val stage = DualPetHugStageView(
+            this, layers, opacity,
+            onSeparate = {
+                // Pulled far enough apart: back to the normal pets, with the role in tears.
+                cancelActionTasks()
+                val now = System.currentTimeMillis()
+                val current = readConfig().put("phase", "idle").put("action", JSONObject.NULL).put("phaseAt", now)
+                    .put("roleMood", "sad").put("roleMoodUntil", now + 10000L)
+                saveConfig(current)
+                emitEvent("native", "separate")
+                main.post { refreshPets() }
+            },
+            onLongPress = { x, y -> showMenu("role", x, y) },
+        )
         if (!stage.ready) return false
         val screen = resources.displayMetrics
         val size = dp(KISS_STAGE_DP * scale)
         val stageX = interactionStageX(size)
         val stageY = interactionStageY(size, position, 7)
         stage.stageLeft = stageX; stage.stageTop = stageY; stage.stageSide = size
-        // Full-screen and touchable, exactly like the kiss stage.
-        val artLp = WindowManager.LayoutParams(screen.widthPixels, screen.heightPixels, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = 0; alpha = 1f }
+        // Same fixed touch box as the kiss stage: no resizing, so no sprite shift/flash.
+        val margin = dp(90f)
+        val winX = (stageX - margin).coerceAtLeast(0)
+        val winY = (stageY - margin).coerceAtLeast(0)
+        val winW = (stageX + size + margin).coerceAtMost(screen.widthPixels) - winX
+        val winH = (stageY + size + margin).coerceAtMost(screen.heightPixels) - winY
+        stage.windowLeft = winX; stage.windowTop = winY
+        val artLp = WindowManager.LayoutParams(winW, winH, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = winX; y = winY; alpha = 1f }
         return runCatching {
             stage.setOnTouchListener { _, event -> stage.onTouchEvent(event); true }
             wm.addView(stage, artLp)
@@ -671,10 +699,41 @@ class DualPetOverlayService : Service() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
         }
+        // Long-press the custom CG to open the role action menu again, so the
+        // same kiss/bonk can be repeated without waiting for the picture to end.
+        attachLongPressMenu(view, "role")
         val params = WindowManager.LayoutParams(width, height, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; this.x = x; this.y = y; alpha = 1f }
-        runCatching { wm.addView(view, params); customCgView = view }
+        runCatching { wm.addView(view, params); customCgView = view; customCgData = dataUrl }
+    }
+
+    /** Long-press helper for non-draggable stage windows: opens the role menu. */
+    private fun attachLongPressMenu(view: View, who: String) {
+        var downX = 0f; var downY = 0f
+        var task: Runnable? = null
+        view.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX; downY = event.rawY
+                    task?.let(main::removeCallbacks)
+                    val pressX = event.rawX; val pressY = event.rawY
+                    task = Runnable { task = null; showMenu(who, pressX, pressY) }.also { main.postDelayed(it, 520L) }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (abs(event.rawX - downX) + abs(event.rawY - downY) > dp(10f)) {
+                        task?.let(main::removeCallbacks); task = null
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    task?.let(main::removeCallbacks); task = null
+                    true
+                }
+                else -> true
+            }
+        }
     }
 
     /** Full-screen, non-touchable window underneath both pets. It is created before
@@ -1251,6 +1310,19 @@ class DualPetOverlayService : Service() {
         return x to y
     }
 
+    /** Anchor the menu near the finger when it was opened by a long-press on a
+     *  kiss / hug stage or custom illustration (which have no pet windows). */
+    private fun menuAnchorAt(centerX: Int, pressY: Int, width: Int, height: Int): Pair<Int, Int> {
+        val screen = resources.displayMetrics
+        val margin = dp(4f)
+        val x = (centerX - width / 2).coerceIn(margin, (screen.widthPixels - width - margin).coerceAtLeast(margin))
+        val maxY = (screen.heightPixels - height - margin).coerceAtLeast(margin)
+        val above = pressY - height - dp(10f)
+        val y = if (above >= margin) above.coerceIn(margin, maxY)
+        else (pressY + dp(24f)).coerceIn(margin, maxY)
+        return x to y
+    }
+
     /** Called whenever a pet window moves; keeps an open panel attached to it. */
     private fun repositionMenu() {
         val view = menuView ?: return
@@ -1419,10 +1491,12 @@ class DualPetOverlayService : Service() {
         }, 150L)
     }
 
-    private fun showMenu(who: String) {
+    private fun showMenu(who: String, pressX: Float? = null, pressY: Float? = null) {
         closeMenu()
         closeUserComposer()
-        if ((if (who == "role") roleParams else userParams) == null) return
+        val hasPet = (if (who == "role") roleParams else userParams) != null
+        val hasStage = customCgView != null || kissStageView != null || hugStageView != null
+        if (!hasPet && !hasStage) return
         val config = readConfig()
         val phase = config.optString("phase")
         val userBase = config.optString("userBaseMood", "neutral")
@@ -1452,7 +1526,8 @@ class DualPetOverlayService : Service() {
         val titleHeight = dp(28f)
         val cancelHeight = buttonHeight
         val height = padding * 2 + titleHeight + rows * buttonHeight + (rows - 1) * gap + gap + cancelHeight
-        val (x, y) = menuAnchor(who, width, height)
+        val (x, y) = if (pressX != null && pressY != null) menuAnchorAt(pressX.toInt(), pressY.toInt(), width, height)
+            else menuAnchor(who, width, height)
         menuWho = who
         menuWidth = width
         menuHeight = height
@@ -1517,10 +1592,23 @@ class DualPetOverlayService : Service() {
         refreshPets()
     }
 
+    private fun cancelActionTasks() {
+        actionTasks.forEach { main.removeCallbacks(it) }
+        actionTasks.clear()
+    }
+
+    private fun postAction(delay: Long, task: Runnable) {
+        actionTasks += task
+        main.postDelayed(task, delay)
+    }
+
     private fun applyChoice(who: String, choice: String) {
         val config = readConfig()
         val now = System.currentTimeMillis()
+        // A manual choice from the overlay ends any running tool peck combo.
+        config.put("actionPeck", false).put("actionPeckAt", 0L)
         if (who == "role" && choice == "collapse") {
+            cancelActionTasks()
             config.put("collapsed", true)
             saveConfig(config)
             removePets()
@@ -1537,6 +1625,8 @@ class DualPetOverlayService : Service() {
             return
         }
         if (who == "role" && choice == "hand" && !config.optBoolean("handHoldAllowed", true)) return
+        // Any new choice supersedes the previous action's pending phase changes.
+        cancelActionTasks()
         if (who == "user") {
             when (choice) {
                 "accept" -> config.put("phase", "interaction").put("phaseAt", now).put("action", "makeup")
@@ -1575,28 +1665,28 @@ class DualPetOverlayService : Service() {
         refreshPets()
         emitEvent(who, choice)
         if (who == "role" && choice in setOf("hand", "kiss", "hug")) {
-            main.postDelayed({
+            postAction(if (choice == "hand") 560L else 520L, Runnable {
                 val next = readConfig()
                 if (next.optString("phase") == "approach" && next.optString("action") == choice) {
                     // Holding hands also reads as "shy" for a moment; every other action shows its pose first.
                     if (choice == "hand") next.put("phase", "holding").put("roleMood", "shy") else next.put("phase", "interaction")
                     advancePhase(next)
                 }
-            }, if (choice == "hand") 560L else 520L)
-            if (choice != "hand") main.postDelayed({
+            })
+            if (choice != "hand") postAction(2380L, Runnable {
                 val next = readConfig()
                 if (next.optString("phase") == "interaction" && next.optString("action") == choice) {
                     next.put("phase", "holding").put("action", "hand")
                     advancePhase(next)
                 }
-            }, 2380L)
+            })
         }
         if (who == "role" && choice == "bonk") {
-            main.postDelayed({
+            postAction(500L, Runnable {
                 val next = readConfig()
                 if (next.optString("phase") == "approach" && next.optString("action") == choice) { next.put("phase", "argument"); advancePhase(next) }
-            }, 500L)
-            main.postDelayed({
+            })
+            postAction(2300L, Runnable {
                 val next = readConfig()
                 if (next.optString("phase") == "argument" && next.optString("action") == choice) {
                     next.put("phase", "apology").put("action", "makeup").put("showApology", true)
@@ -1604,13 +1694,13 @@ class DualPetOverlayService : Service() {
                     advancePhase(next)
                     showSpeechBubble(line("apology"))
                 }
-            }, 2300L)
+            })
         }
         if (who == "user" && choice == "accept") {
-            main.postDelayed({
+            postAction(1700L, Runnable {
                 val next = readConfig()
                 if (next.optString("phase") == "interaction") { next.put("phase", "holding").put("action", "hand"); advancePhase(next) }
-            }, 1700L)
+            })
         }
     }
 
@@ -1714,6 +1804,46 @@ private object OverlayBitmapCache {
     }
 }
 
+/** 角色工具连击时从两人之间冒出的粉色小爱心，随 600ms 的啄米周期上浮淡出。 */
+private fun drawStagePeckHearts(canvas: Canvas, cx: Float, baseY: Float, side: Float, paint: Paint, path: Path, startedAt: Long, cycleMs: Long) {
+    val cycle = if (cycleMs > 0L) cycleMs else 600L
+    val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+    val phase = (elapsed % cycle).toFloat() / cycle.toFloat()
+    val unit = side * 0.085f
+    for (i in 0 until 4) {
+        val t = (phase + i * 0.15f) % 1f
+        if (t > 0.78f) continue
+        val k = t / 0.78f
+        val alpha = (sin(Math.PI * k).toFloat().coerceIn(0f, 1f) * 240f).roundToInt()
+        if (alpha <= 0) continue
+        val x = cx + when (i) {
+            0 -> -unit * (1.4f + k * 0.9f)
+            1 -> unit * (1.3f + k * 0.8f)
+            2 -> -unit * 0.35f * k
+            else -> unit * 0.45f * k
+        }
+        val y = baseY - unit * (0.4f + k * (2.1f + i * 0.22f))
+        val s = unit * (0.5f + i * 0.06f) * (0.65f + 0.45f * sin(Math.PI * k).toFloat())
+        paint.color = when (i) {
+            0 -> 0xFFF26A9C.toInt()
+            1 -> 0xFFFF8FB8.toInt()
+            2 -> 0xFFEF5B93.toInt()
+            else -> 0xFFF9A5C4.toInt()
+        }
+        paint.alpha = alpha
+        drawStageHeart(canvas, x, y, s, path, paint)
+    }
+}
+
+private fun drawStageHeart(canvas: Canvas, cx: Float, cy: Float, s: Float, path: Path, paint: Paint) {
+    path.reset()
+    path.moveTo(cx, cy + s * 0.9f)
+    path.cubicTo(cx - s * 1.6f, cy - s * 0.05f, cx - s * 0.95f, cy - s * 1.25f, cx, cy - s * 0.38f)
+    path.cubicTo(cx + s * 0.95f, cy - s * 1.25f, cx + s * 1.6f, cy - s * 0.05f, cx, cy + s * 0.9f)
+    path.close()
+    canvas.drawPath(path, paint)
+}
+
 /** Interactive built-in hug stage. The PSD's layers interleave between the two
  *  people (the role's back arm over the user's clothes, the user's hair over
  *  everything), so the whole stack is drawn in its own order; each layer moves
@@ -1723,6 +1853,7 @@ private class DualPetHugStageView(
     layersData: JSONArray,
     opacity: Float,
     private val onSeparate: () -> Unit,
+    private val onLongPress: (Float, Float) -> Unit,
 ) : View(context) {
     private class Layer(val side: Int, val bitmap: Bitmap)
     private val layers: List<Layer> = buildList {
@@ -1743,23 +1874,71 @@ private class DualPetHugStageView(
     private var downY = 0f
     private var originX = 0f
     private var originY = 0f
-    /** Where the stage box sits on screen; set by the host before the view is attached.
-     *  The window covers the whole screen, so touches arrive in screen coordinates. */
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var lastRawX = 0f
+    private var lastRawY = 0f
+    /** Long-press opens the role action menu (for repeating 亲亲/抱抱/爆锤 without waiting). */
+    private val longPressTask = Runnable {
+        active = -1
+        offsets[0][0] = 0f; offsets[0][1] = 0f; offsets[1][0] = 0f; offsets[1][1] = 0f
+        invalidate()
+        onLongPress(lastRawX, lastRawY)
+    }
+    /** Where the stage box sits on screen; set by the host before the view is attached. */
     var stageLeft = 0
     var stageTop = 0
     var stageSide = 0
+    /** Top-left of this view's bounded window on screen; drawing uses view-local coords. */
+    var windowLeft = 0
+    var windowTop = 0
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = (255 * opacity).roundToInt() }
+    /** 角色工具连击：保持在拥抱舞台里，两个小人周期性拉开一点再贴回去。 */
+    private val peckGapPx = 6f * context.resources.displayMetrics.density
+    private var peckActive = false
+    private var peckStartedAt = 0L
+    private var peckCycleMs = 600L
+    private var peckOffsetX = 0f
+    private val peckHeartPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val peckHeartPath = Path()
+    private val peckTicker = object : Runnable {
+        override fun run() {
+            if (!peckActive) return
+            val elapsed = (System.currentTimeMillis() - peckStartedAt).coerceAtLeast(0L)
+            val phase = (elapsed % peckCycleMs).toFloat() / peckCycleMs.toFloat()
+            peckOffsetX = sin(Math.PI * phase).toFloat().coerceAtLeast(0f) * peckGapPx
+            invalidate()
+            postOnAnimation(this)
+        }
+    }
+
+    fun setPeck(active: Boolean, startedAt: Long, cycleMs: Long) {
+        val cycle = if (cycleMs > 0L) cycleMs else 600L
+        if (peckActive == active && peckStartedAt == startedAt && peckCycleMs == cycle) return
+        peckActive = active; peckStartedAt = startedAt; peckCycleMs = cycle
+        removeCallbacks(peckTicker)
+        peckOffsetX = 0f
+        if (active) postOnAnimation(peckTicker) else invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressTask)
+        removeCallbacks(peckTicker)
+        super.onDetachedFromWindow()
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val left = stageLeft.toFloat()
-        val top = stageTop.toFloat()
+        val left = (stageLeft - windowLeft).toFloat()
+        val top = (stageTop - windowTop).toFloat()
         val side = stageSide.toFloat()
         for (layer in layers) {
-            val dx = offsets[layer.side][0]
+            val peckDx = if (layer.side == 0) -peckOffsetX else peckOffsetX
+            val dx = offsets[layer.side][0] + peckDx
             val dy = offsets[layer.side][1]
             canvas.drawBitmap(layer.bitmap, null, RectF(left + dx, top + dy, left + side + dx, top + side + dy), paint)
         }
+        if (peckActive) drawStagePeckHearts(canvas, left + side / 2f, top + side * 0.34f, side, peckHeartPaint, peckHeartPath, peckStartedAt, peckCycleMs)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1767,29 +1946,53 @@ private class DualPetHugStageView(
         val reachY = resources.displayMetrics.heightPixels.toFloat()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                // Grab whichever of the two sprites is nearer the finger.
-                val center0 = stageLeft + offsets[0][0] + stageSide / 2f
-                val center1 = stageLeft + offsets[1][0] + stageSide / 2f
+                // Grab whichever of the two sprites is nearer the finger (view-local x).
+                val baseLeft = (stageLeft - windowLeft).toFloat()
+                val center0 = baseLeft + offsets[0][0] + stageSide / 2f
+                val center1 = baseLeft + offsets[1][0] + stageSide / 2f
                 active = if (abs(event.x - center0) <= abs(event.x - center1)) 0 else 1
                 downX = event.rawX; downY = event.rawY
+                downRawX = event.rawX; downRawY = event.rawY
+                lastRawX = event.rawX; lastRawY = event.rawY
                 originX = offsets[active][0]; originY = offsets[active][1]
+                removeCallbacks(longPressTask)
+                postDelayed(longPressTask, 520L)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                lastRawX = event.rawX; lastRawY = event.rawY
+                if (kotlin.math.hypot(event.rawX - downRawX, event.rawY - downRawY) > dp(10f)) removeCallbacks(longPressTask)
                 if (active < 0) return false
                 offsets[active][0] = (originX + event.rawX - downX).coerceIn(-reachX, reachX)
                 offsets[active][1] = (originY + event.rawY - downY).coerceIn(-reachY, reachY)
+                // End the kiss as soon as the pull passes the threshold: the sprite stays
+                // inside the fixed window (margin 90dp > 80dp + peck offset), so no box edge shows.
+                if (kotlin.math.hypot(offsets[active][0], offsets[active][1]) > dp(80f)) {
+                    active = -1
+                    peckActive = false
+                    removeCallbacks(peckTicker)
+                    visibility = View.INVISIBLE
+                    onSeparate()
+                    return true
+                }
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (active < 0) return false
+                removeCallbacks(longPressTask)
+                if (active < 0) return true
                 val far = kotlin.math.hypot(offsets[active][0], offsets[active][1]) > dp(80f)
-                if (far) onSeparate() else {
+                if (far) {
+                    active = -1
+                    peckActive = false
+                    removeCallbacks(peckTicker)
+                    visibility = View.INVISIBLE
+                    onSeparate()
+                } else {
                     offsets[active][0] = 0f; offsets[active][1] = 0f
                     invalidate()
+                    active = -1
                 }
-                active = -1
                 return true
             }
         }
@@ -1809,6 +2012,7 @@ private class DualPetKissStageView(
     userData: String,
     opacity: Float,
     private val onSeparate: () -> Unit,
+    private val onLongPress: (Float, Float) -> Unit,
 ) : View(context) {
     private val roleBitmap = decodeDataUrl(roleData)
     private val userBitmap = decodeDataUrl(userData)
@@ -1819,20 +2023,69 @@ private class DualPetKissStageView(
     private var downY = 0f
     private var originX = 0f
     private var originY = 0f
-    /** Where the stage box sits on screen; set by the host before the view is attached.
-     *  The window covers the whole screen, so touches arrive in screen coordinates. */
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var lastRawX = 0f
+    private var lastRawY = 0f
+    /** Long-press opens the role action menu (for repeating 亲亲/抱抱/爆锤 without waiting). */
+    private val longPressTask = Runnable {
+        active = -1
+        offsets[0][0] = 0f; offsets[0][1] = 0f; offsets[1][0] = 0f; offsets[1][1] = 0f
+        invalidate()
+        onLongPress(lastRawX, lastRawY)
+    }
+    /** Where the stage box sits on screen; set by the host before the view is attached. */
     var stageLeft = 0
     var stageTop = 0
     var stageSide = 0
+    /** Top-left of this view's bounded window on screen; drawing uses view-local coords. */
+    var windowLeft = 0
+    var windowTop = 0
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = (255 * opacity).roundToInt() }
+    /** 角色工具连击：保持在亲亲舞台里，两个小人周期性拉开一点再贴回去。 */
+    private val peckGapPx = 6f * context.resources.displayMetrics.density
+    private var peckActive = false
+    private var peckStartedAt = 0L
+    private var peckCycleMs = 600L
+    private var peckOffsetX = 0f
+    private val peckHeartPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val peckHeartPath = Path()
+    private val peckTicker = object : Runnable {
+        override fun run() {
+            if (!peckActive) return
+            val elapsed = (System.currentTimeMillis() - peckStartedAt).coerceAtLeast(0L)
+            val phase = (elapsed % peckCycleMs).toFloat() / peckCycleMs.toFloat()
+            peckOffsetX = sin(Math.PI * phase).toFloat().coerceAtLeast(0f) * peckGapPx
+            invalidate()
+            postOnAnimation(this)
+        }
+    }
+
+    fun setPeck(active: Boolean, startedAt: Long, cycleMs: Long) {
+        val cycle = if (cycleMs > 0L) cycleMs else 600L
+        if (peckActive == active && peckStartedAt == startedAt && peckCycleMs == cycle) return
+        peckActive = active; peckStartedAt = startedAt; peckCycleMs = cycle
+        removeCallbacks(peckTicker)
+        peckOffsetX = 0f
+        if (active) postOnAnimation(peckTicker) else invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressTask)
+        removeCallbacks(peckTicker)
+        super.onDetachedFromWindow()
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val left = stageLeft.toFloat()
-        val top = stageTop.toFloat()
+        val left = (stageLeft - windowLeft).toFloat()
+        val top = (stageTop - windowTop).toFloat()
         val side = stageSide.toFloat()
-        roleBitmap?.let { canvas.drawBitmap(it, null, RectF(left + offsets[0][0], top + offsets[0][1], left + side + offsets[0][0], top + side + offsets[0][1]), paint) }
-        userBitmap?.let { canvas.drawBitmap(it, null, RectF(left + offsets[1][0], top + offsets[1][1], left + side + offsets[1][0], top + side + offsets[1][1]), paint) }
+        val roleDx = offsets[0][0] - peckOffsetX
+        val userDx = offsets[1][0] + peckOffsetX
+        roleBitmap?.let { canvas.drawBitmap(it, null, RectF(left + roleDx, top + offsets[0][1], left + side + roleDx, top + side + offsets[0][1]), paint) }
+        userBitmap?.let { canvas.drawBitmap(it, null, RectF(left + userDx, top + offsets[1][1], left + side + userDx, top + side + offsets[1][1]), paint) }
+        if (peckActive) drawStagePeckHearts(canvas, left + side / 2f, top + side * 0.34f, side, peckHeartPaint, peckHeartPath, peckStartedAt, peckCycleMs)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1840,29 +2093,53 @@ private class DualPetKissStageView(
         val reachY = resources.displayMetrics.heightPixels.toFloat()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                // Grab whichever of the two sprites is nearer the finger.
-                val center0 = stageLeft + offsets[0][0] + stageSide / 2f
-                val center1 = stageLeft + offsets[1][0] + stageSide / 2f
+                // Grab whichever of the two sprites is nearer the finger (view-local x).
+                val baseLeft = (stageLeft - windowLeft).toFloat()
+                val center0 = baseLeft + offsets[0][0] + stageSide / 2f
+                val center1 = baseLeft + offsets[1][0] + stageSide / 2f
                 active = if (abs(event.x - center0) <= abs(event.x - center1)) 0 else 1
                 downX = event.rawX; downY = event.rawY
+                downRawX = event.rawX; downRawY = event.rawY
+                lastRawX = event.rawX; lastRawY = event.rawY
                 originX = offsets[active][0]; originY = offsets[active][1]
+                removeCallbacks(longPressTask)
+                postDelayed(longPressTask, 520L)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                lastRawX = event.rawX; lastRawY = event.rawY
+                if (kotlin.math.hypot(event.rawX - downRawX, event.rawY - downRawY) > dp(10f)) removeCallbacks(longPressTask)
                 if (active < 0) return false
                 offsets[active][0] = (originX + event.rawX - downX).coerceIn(-reachX, reachX)
                 offsets[active][1] = (originY + event.rawY - downY).coerceIn(-reachY, reachY)
+                // End the kiss as soon as the pull passes the threshold: the sprite stays
+                // inside the fixed window (margin 90dp > 80dp + peck offset), so no box edge shows.
+                if (kotlin.math.hypot(offsets[active][0], offsets[active][1]) > dp(80f)) {
+                    active = -1
+                    peckActive = false
+                    removeCallbacks(peckTicker)
+                    visibility = View.INVISIBLE
+                    onSeparate()
+                    return true
+                }
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (active < 0) return false
+                removeCallbacks(longPressTask)
+                if (active < 0) return true
                 val far = kotlin.math.hypot(offsets[active][0], offsets[active][1]) > dp(80f)
-                if (far) onSeparate() else {
+                if (far) {
+                    active = -1
+                    peckActive = false
+                    removeCallbacks(peckTicker)
+                    visibility = View.INVISIBLE
+                    onSeparate()
+                } else {
                     offsets[active][0] = 0f; offsets[active][1] = 0f
                     invalidate()
+                    active = -1
                 }
-                active = -1
                 return true
             }
         }

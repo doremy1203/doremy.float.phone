@@ -66,6 +66,82 @@ import { hydrateKvDb } from "@/lib/kv-db";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
+import type { MemoryConfig } from "@/lib/memory-types";
+import { clearCharacterMemoryConfig, hasCharacterMemoryConfig, loadMemoryConfig, saveMemoryConfig } from "@/lib/memory-storage";
+
+type MemoryBudgetKey = "shortTermTokenBudget" | "longTermTokenBudget" | "coreMemoryTokenBudget";
+const MEMORY_BUDGET_FIELDS: Array<{ key: MemoryBudgetKey; label: string; desc: string }> = [
+    { key: "shortTermTokenBudget", label: "短期记忆 + 最近上下文", desc: "聊天历史、群聊、跨应用近期事件等截断量" },
+    { key: "longTermTokenBudget", label: "长期记忆", desc: "长期记忆注入量" },
+    { key: "coreMemoryTokenBudget", label: "核心记忆", desc: "核心记忆注入量" },
+];
+function MemoryBudgetBindingCard({ characterId, characterName }: { characterId?: string; characterName?: string }) {
+    const [config, setConfig] = useState<MemoryConfig>(() => loadMemoryConfig(characterId));
+    const [hasCustom, setHasCustom] = useState(() => Boolean(characterId && hasCharacterMemoryConfig(characterId)));
+    useEffect(() => {
+        setConfig(loadMemoryConfig(characterId));
+        setHasCustom(Boolean(characterId && hasCharacterMemoryConfig(characterId)));
+    }, [characterId]);
+    const updateBudget = (key: MemoryBudgetKey, raw: string) => {
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed)) return;
+        const value = Math.max(0, Math.min(100000, Math.round(parsed)));
+        const next = { ...config, [key]: value };
+        saveMemoryConfig(next, characterId);
+        setConfig(next);
+        if (characterId) setHasCustom(true);
+    };
+    const resetToGlobal = () => {
+        if (!characterId) return;
+        clearCharacterMemoryConfig(characterId);
+        setConfig(loadMemoryConfig(characterId));
+        setHasCustom(false);
+    };
+    return (
+        <div className="menu-group">
+            <div className="menu-item">
+                <div className="menu-label-group">
+                    <span className="menu-label">记忆截断值 · {characterId ? (characterName || "角色") : "全局默认"}</span>
+                    <span className="menu-desc">
+                        {characterId
+                            ? (hasCustom ? "已为当前角色单独配置；未填项沿用角色设置，不会影响其他角色。" : "当前继承全局默认；修改任意一项后会保存为当前角色的专属设置。")
+                            : "未单独配置记忆设置的角色使用这里的全局默认值。"}
+                    </span>
+                </div>
+            </div>
+            {MEMORY_BUDGET_FIELDS.map(field => (
+                <label key={field.key} className="menu-item" style={{ cursor: "default" }}>
+                    <div className="menu-label-group">
+                        <span className="menu-label">{field.label}</span>
+                        <span className="menu-desc">{field.desc}</span>
+                    </div>
+                    <div className="menu-right">
+                        <input
+                            type="number"
+                            className="input"
+                            style={{ width: 104, textAlign: "right" }}
+                            min={0}
+                            max={100000}
+                            step={100}
+                            value={config[field.key]}
+                            onChange={event => updateBudget(field.key, event.target.value)}
+                        />
+                    </div>
+                </label>
+            ))}
+            <div className="menu-item">
+                <div className="menu-label-group">
+                    <span className="menu-desc">来源开关、自动总结、总结间隔、提示词等其余记忆参数请在「资源库 → 记忆 → 记忆设置」中按角色切换编辑。</span>
+                </div>
+                {characterId && hasCustom ? (
+                    <div className="menu-right">
+                        <button type="button" className="ui-btn ui-btn-outline py-1 px-3 ts-12" onClick={resetToGlobal}>恢复继承全局</button>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    );
+}
 
 type Level = "global" | "app-list" | "character" | "app";
 type AppBindingScope = "global" | "character";
@@ -1076,6 +1152,11 @@ export function BindingManager() {
                             {renderAuxSelect("reasoningTranslateApiConfigId", "思维链翻译 API")}
                         </div>
                     </section>
+
+                    <section className="flex flex-col gap-3">
+                        <p className="settings-menu-section-title">记忆截断值</p>
+                        <MemoryBudgetBindingCard />
+                    </section>
                 </>
             )}
             {renderGlobalPickerSheet()}
@@ -1127,6 +1208,11 @@ export function BindingManager() {
                     <section className="flex flex-col gap-3">
                         <p className="settings-menu-section-title">Character Defaults</p>
                         {renderCharacterSlotCards()}
+                    </section>
+
+                    <section className="flex flex-col gap-3">
+                        <p className="settings-menu-section-title">角色记忆设置</p>
+                        <MemoryBudgetBindingCard characterId={selectedCharId} characterName={loadCharacters().find(character => character.id === selectedCharId)?.name} />
                     </section>
 
                     <section className="flex flex-col gap-3">

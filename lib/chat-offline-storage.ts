@@ -1,9 +1,19 @@
 import { loadChatSessions } from "./chat-storage";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
-import { kvGet, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
+import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 
 const CHAT_OFFLINE_TURNS_PREFIX = "ai_phone_chat_offline_turns:";
 registerDynamicPrefix(CHAT_OFFLINE_TURNS_PREFIX);
+
+export type ChatOfflineSceneImage = {
+    id: string;
+    mediaRef: string;
+    prompt: string;
+    /** 用户重新生图时填写的补充画面描述（可留空，留空则按当前线下场景自动生成）。 */
+    customPrompt?: string;
+    mimeType?: string;
+    createdAt: string;
+};
 
 export type ChatOfflineTurn = {
     id: string;
@@ -16,7 +26,17 @@ export type ChatOfflineTurn = {
     reasoningText?: string; // 模型思维链（reasoning/CoT）内容
     thinkingText?: string; // 预设格式 <thinking> 标签解析出的思维链（展示优先于 reasoningText）
     thinkingTag?: string; // 实际用于提取思维链的标签名（preset.thinking_tag 或默认 thinking）
+    /** 线下场景生图（独立于生活系统/线上图片）。 */
+    images?: ChatOfflineSceneImage[];
     createdAt: string;
+};
+
+export type ChatOfflineOrphanSession = {
+    sessionId: string;
+    turnCount: number;
+    firstCreatedAt: string;
+    lastCreatedAt: string;
+    preview: string;
 };
 
 export type ChatOfflineProjectionEntry = {
@@ -61,6 +81,15 @@ function normalizeTurn(value: unknown): ChatOfflineTurn | null {
         reasoningText: typeof item.reasoningText === "string" ? item.reasoningText : undefined,
         thinkingText: typeof item.thinkingText === "string" ? item.thinkingText : undefined,
         thinkingTag: typeof item.thinkingTag === "string" ? item.thinkingTag : undefined,
+        images: Array.isArray(item.images)
+            ? item.images.filter((image): image is ChatOfflineSceneImage =>
+                Boolean(image) && typeof image.id === "string" && typeof image.mediaRef === "string" && typeof image.createdAt === "string"
+            ).map(image => ({
+                ...image,
+                prompt: typeof image.prompt === "string" ? image.prompt : "",
+                ...(typeof image.customPrompt === "string" && image.customPrompt.trim() ? { customPrompt: image.customPrompt.trim() } : {}),
+            }))
+            : undefined,
         createdAt: item.createdAt,
     };
 }
@@ -122,7 +151,7 @@ export function appendChatOfflineTurn(input: {
 export function updateChatOfflineTurn(
     sessionId: string,
     turnId: string,
-    patch: Partial<Pick<ChatOfflineTurn, "userContent" | "assistantContent" | "summary" | "summaryTag" | "rawText" | "reasoningText" | "thinkingText" | "thinkingTag">>,
+    patch: Partial<Pick<ChatOfflineTurn, "userContent" | "assistantContent" | "summary" | "summaryTag" | "rawText" | "reasoningText" | "thinkingText" | "thinkingTag" | "images">>,
 ): ChatOfflineTurn | null {
     let updated: ChatOfflineTurn | null = null;
     const turns = loadChatOfflineTurns(sessionId).map((turn) => {
@@ -138,6 +167,42 @@ export function updateChatOfflineTurn(
     return updated;
 }
 
+export function addChatOfflineSceneImage(sessionId: string, turnId: string, image: Omit<ChatOfflineSceneImage, "id" | "createdAt">): ChatOfflineTurn | null {
+    const entry: ChatOfflineSceneImage = {
+        ...image,
+        id: `offline_img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+    };
+    const turn = loadChatOfflineTurns(sessionId).find(item => item.id === turnId);
+    if (!turn) return null;
+    return updateChatOfflineTurn(sessionId, turnId, { images: [...(turn.images || []), entry] });
+}
+
+export function replaceChatOfflineSceneImage(
+    sessionId: string,
+    turnId: string,
+    imageId: string,
+    image: Omit<ChatOfflineSceneImage, "id" | "createdAt">,
+): ChatOfflineTurn | null {
+    const turn = loadChatOfflineTurns(sessionId).find(item => item.id === turnId);
+    if (!turn || !(turn.images || []).some(item => item.id === imageId)) return null;
+    const images = (turn.images || []).map(item => item.id === imageId
+        ? {
+            ...image,
+            id: item.id,
+            createdAt: new Date().toISOString(),
+            ...(image.customPrompt?.trim() ? { customPrompt: image.customPrompt.trim() } : {}),
+        }
+        : item);
+    return updateChatOfflineTurn(sessionId, turnId, { images });
+}
+
+export function removeChatOfflineSceneImage(sessionId: string, turnId: string, imageId: string): ChatOfflineTurn | null {
+    const turn = loadChatOfflineTurns(sessionId).find(item => item.id === turnId);
+    if (!turn) return null;
+    return updateChatOfflineTurn(sessionId, turnId, { images: (turn.images || []).filter(image => image.id !== imageId) });
+}
+
 export function deleteChatOfflineTurn(sessionId: string, turnId: string): ChatOfflineTurn[] {
     const next = loadChatOfflineTurns(sessionId).filter((turn) => turn.id !== turnId);
     saveChatOfflineTurns(sessionId, next);
@@ -151,6 +216,51 @@ export function deleteChatOfflineTurnsFrom(sessionId: string, turnId: string): C
     const next = turns.slice(0, idx);
     saveChatOfflineTurns(sessionId, next);
     return next;
+}
+
+/** 找出 KV 中存在、但会话表已没有对应会话的线下记录（例如会话被删除/重建后遗留）。 */
+export function loadOrphanChatOfflineSessions(): ChatOfflineOrphanSession[] {
+    const existingSessionIds = new Set(loadChatSessions().map((session) => session.id));
+    const orphans: ChatOfflineOrphanSession[] = [];
+    for (const key of kvKeysWithPrefix(CHAT_OFFLINE_TURNS_PREFIX)) {
+        const sessionId = key.slice(CHAT_OFFLINE_TURNS_PREFIX.length);
+        if (!sessionId || existingSessionIds.has(sessionId)) continue;
+        const turns = loadChatOfflineTurns(sessionId);
+        if (turns.length === 0) continue;
+        const first = turns[0];
+        const last = turns[turns.length - 1];
+        orphans.push({
+            sessionId,
+            turnCount: turns.length,
+            firstCreatedAt: first.createdAt,
+            lastCreatedAt: last.createdAt,
+            preview: getChatOfflineTurnPreview(last),
+        });
+    }
+    return orphans.sort((a, b) => b.lastCreatedAt.localeCompare(a.lastCreatedAt));
+}
+
+/** 把孤立会话的线下记录合并进当前会话，返回实际并入的轮次数。 */
+export function adoptOrphanChatOfflineTurns(sourceSessionId: string, targetSessionId: string): number {
+    if (!sourceSessionId || !targetSessionId || sourceSessionId === targetSessionId) return 0;
+    const sourceTurns = loadChatOfflineTurns(sourceSessionId);
+    if (sourceTurns.length === 0) return 0;
+    const targetTurns = loadChatOfflineTurns(targetSessionId);
+    const existingIds = new Set(targetTurns.map((turn) => turn.id));
+    const adopted: ChatOfflineTurn[] = [];
+    for (const turn of sourceTurns) {
+        if (existingIds.has(turn.id)) continue;
+        existingIds.add(turn.id);
+        adopted.push({ ...turn, sessionId: targetSessionId });
+    }
+    if (adopted.length > 0) {
+        saveChatOfflineTurns(targetSessionId, [...targetTurns, ...adopted]);
+    }
+    kvRemove(storageKey(sourceSessionId));
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-offline-turns-updated", { detail: { sessionId: targetSessionId } }));
+    }
+    return adopted.length;
 }
 
 function compactProjectionText(text: string, maxLen: number): string {

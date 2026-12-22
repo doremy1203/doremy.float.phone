@@ -1038,7 +1038,7 @@ async function buildCompanionDeclarePromptPayload(
     characterId, "adventure", { history, userName: userIdentity?.name }
   );
 
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(characterId);
   const [memResults, coreResults] = await Promise.all([
     retrieveMemoriesForPrompt(characterId, wbActivationContext, memConfig).catch(() => null),
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => null),

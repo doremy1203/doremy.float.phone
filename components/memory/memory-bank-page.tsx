@@ -12,6 +12,8 @@ import { DEFAULT_CORE_MEMORY_PROMPT, DEFAULT_SUMMARIZATION_PROMPT } from "@/lib/
 import {
     loadMemoryConfig,
     saveMemoryConfig,
+    clearCharacterMemoryConfig,
+    hasCharacterMemoryConfig,
     loadMemoryEntriesByType,
     saveMemoryEntry,
     deleteMemoryEntry,
@@ -209,6 +211,8 @@ type Props = {
     view: MemoryView;
     selectedCharId?: string;
     onSelectChar: (charId: string) => void;
+    /** 记忆设置页切换角色但停留在设置页。 */
+    onSelectConfigChar?: (charId: string) => void;
     onNotice?: (msg: string) => void;
     filterOpen?: boolean;
     onFilterOpenChange?: (open: boolean) => void;
@@ -219,12 +223,15 @@ export function MemoryBankPage({
     view,
     selectedCharId,
     onSelectChar,
+    onSelectConfigChar,
     onNotice,
     filterOpen = false,
     onFilterOpenChange,
     onFilterStateChange,
 }: Props) {
-    const [config, setConfig] = useState<MemoryConfig>(loadMemoryConfig);
+    const [configCharId, setConfigCharId] = useState<string>(() => selectedCharId || loadCharacters()[0]?.id || "__global__");
+    const configTargetCharacterId = configCharId && configCharId !== "__global__" ? configCharId : undefined;
+    const [config, setConfig] = useState<MemoryConfig>(() => loadMemoryConfig(configTargetCharacterId));
     const [characters, setCharacters] = useState<CharacterMemoryInfo[]>([]);
     const [activeTab, setActiveTab] = useState<MemoryTab>("short");
     const [coreEntries, setCoreEntries] = useState<MemoryEntry[]>([]);
@@ -246,6 +253,32 @@ export function MemoryBankPage({
     const [summarizeRangeOpen, setSummarizeRangeOpen] = useState(false);
     const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
     const [activeTimelineTags, setActiveTimelineTags] = useState<Set<string>>(new Set());
+
+    useEffect(() => {
+        if (selectedCharId && selectedCharId !== configCharId) setConfigCharId(selectedCharId);
+    }, [selectedCharId, configCharId]);
+
+    useEffect(() => {
+        if (view !== "settings") return;
+        setConfig(loadMemoryConfig(configTargetCharacterId));
+        setEditingPrompt(null);
+        setEditingCorePrompt(null);
+        if (configTargetCharacterId) onSelectConfigChar?.(configTargetCharacterId);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [view, configTargetCharacterId]);
+
+    const switchConfigCharacter = (characterId: string) => {
+        setConfigCharId(characterId);
+        setConfig(loadMemoryConfig(characterId === "__global__" ? undefined : characterId));
+        setEditingPrompt(null);
+        setEditingCorePrompt(null);
+        if (characterId !== "__global__") {
+            onSelectConfigChar?.(characterId);
+            onNotice?.(`正在编辑 ${loadCharacters().find(c => c.id === characterId)?.name || "角色"} 的记忆设置`);
+        } else {
+            onNotice?.("正在编辑全局默认记忆设置");
+        }
+    };
 
     const disabledSourceCount = MEMORY_SOURCE_OPTIONS
         .filter(source => (config.shortTermAllowedSources ?? {})[source.key] === false).length;
@@ -480,7 +513,7 @@ export function MemoryBankPage({
         const nextValue = Math.min(MEMORY_TOKEN_BUDGET_MAX, Math.max(min, Math.round(value)));
         const next = { ...config, [key]: nextValue };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
     };
 
     const saveInterval = (value: number) => {
@@ -488,7 +521,7 @@ export function MemoryBankPage({
         const nextValue = Math.min(200, Math.max(10, Math.round(value)));
         const next = { ...config, summarizationEventInterval: nextValue };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
     };
 
     const saveCoreInterval = (value: number) => {
@@ -496,7 +529,7 @@ export function MemoryBankPage({
         const nextValue = Math.min(20, Math.max(1, Math.round(value)));
         const next = { ...config, coreSummarizationInterval: nextValue };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
     };
 
     // ── Prompt editing ──
@@ -504,7 +537,7 @@ export function MemoryBankPage({
         if (editingPrompt === null) return;
         const next = { ...config, summarizationPrompt: editingPrompt };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
         showNotice("提示词已保存");
     };
 
@@ -512,7 +545,7 @@ export function MemoryBankPage({
         setEditingPrompt(DEFAULT_SUMMARIZATION_PROMPT);
         const next = { ...config, summarizationPrompt: DEFAULT_SUMMARIZATION_PROMPT };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
         showNotice("已恢复默认提示词");
     };
 
@@ -520,7 +553,7 @@ export function MemoryBankPage({
         if (editingCorePrompt === null) return;
         const next = { ...config, coreMemoryPrompt: editingCorePrompt };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
         showNotice("核心记忆提示词已保存");
     };
 
@@ -528,7 +561,7 @@ export function MemoryBankPage({
         setEditingCorePrompt(DEFAULT_CORE_MEMORY_PROMPT);
         const next = { ...config, coreMemoryPrompt: DEFAULT_CORE_MEMORY_PROMPT };
         setConfig(next);
-        saveMemoryConfig(next);
+        saveMemoryConfig(next, configTargetCharacterId);
         showNotice("核心记忆提示词已恢复默认");
     };
 
@@ -955,8 +988,42 @@ export function MemoryBankPage({
         const isCoreModified = currentCorePrompt !== (config.coreMemoryPrompt ?? DEFAULT_CORE_MEMORY_PROMPT);
         const isCoreDefault = (config.coreMemoryPrompt ?? DEFAULT_CORE_MEMORY_PROMPT) === DEFAULT_CORE_MEMORY_PROMPT;
 
+        const configCharacters = loadCharacters();
+        const configTargetName = configTargetCharacterId
+            ? configCharacters.find(c => c.id === configTargetCharacterId)?.name || "角色"
+            : "全局默认";
+        const hasCustomMemoryConfig = Boolean(configTargetCharacterId && hasCharacterMemoryConfig(configTargetCharacterId));
         return (
             <div className="page-menu memory-settings-menu">
+                <p className="menu-group-desc mx-2">编辑记忆设置</p>
+                <div className="menu-group">
+                    <div className="menu-item">
+                        <MemorySettingsIcon icon={Users} color={BINDING_ACCENTS.identity} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">当前编辑角色</span>
+                            <span className="menu-desc">{hasCustomMemoryConfig ? "已单独配置（独立于全局默认）" : "当前跟随全局默认，修改任意项后会保存为角色专属设置"}</span>
+                        </div>
+                        <div className="menu-right">
+                            <select className="input" aria-label="选择要编辑记忆设置的角色" value={configCharId} onChange={event => switchConfigCharacter(event.target.value)}>
+                                {configCharacters.map(character => <option key={character.id} value={character.id}>{character.name}</option>)}
+                                <option value="__global__">全局默认</option>
+                            </select>
+                        </div>
+                    </div>
+                    {hasCustomMemoryConfig && configTargetCharacterId ? (
+                        <div className="menu-item">
+                            <MemorySettingsIcon icon={Archive} color={BINDING_ACCENTS.memory} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">恢复继承全局默认</span>
+                                <span className="menu-desc">删除 {configTargetName} 的独立记忆设置，回到全局默认</span>
+                            </div>
+                            <div className="menu-right">
+                                <button className="ui-btn ui-btn-outline py-1 px-3 ts-12" onClick={() => { clearCharacterMemoryConfig(configTargetCharacterId); setConfig(loadMemoryConfig(configTargetCharacterId)); onNotice?.("已恢复继承全局默认"); }}>重置</button>
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+
                 {/* Manual summarize */}
                 {selectedCharId && (
                     <>
@@ -1071,7 +1138,7 @@ export function MemoryBankPage({
                                                         shortTermAllowedSources: { ...allowed, [source.key]: !isChecked },
                                                     };
                                                     setConfig(next);
-                                                    saveMemoryConfig(next);
+                                                    saveMemoryConfig(next, configTargetCharacterId);
                                                 }}
                                             >
                                                 {source.label}
@@ -1090,7 +1157,7 @@ export function MemoryBankPage({
                                                     data-off={isChecked ? undefined : ""} aria-pressed={isChecked}
                                                     onClick={() => {
                                                         const next = { ...config, longTermAllowedSources: { ...allowed, [source.key]: !isChecked } };
-                                                        setConfig(next); saveMemoryConfig(next);
+                                                        setConfig(next); saveMemoryConfig(next, configTargetCharacterId);
                                                     }}>
                                                     {source.label}
                                                 </button>
@@ -1114,7 +1181,7 @@ export function MemoryBankPage({
                                             <input type="number" min={0} max={200} value={Number(limits[key] ?? 0)} onChange={event => {
                                                 const value = Math.max(0, Math.min(200, Number(event.target.value) || 0));
                                                 const next = { ...config, shortTermAppLimits: { ...limits, [key]: value } };
-                                                setConfig(next); saveMemoryConfig(next);
+                                                setConfig(next); saveMemoryConfig(next, configTargetCharacterId);
                                             }} style={{ width: 70, padding: "6px 8px", borderRadius: 8, border: "1px solid var(--border, #ddd)", background: "var(--surface, #fff)", color: "inherit" }} />
                                         </label>;
                                     })}
@@ -1137,7 +1204,7 @@ export function MemoryBankPage({
                             <Toggle checked={config.autoSummarizeEnabled ?? true} onChange={(v) => {
                                 const next = { ...config, autoSummarizeEnabled: v };
                                 setConfig(next);
-                                saveMemoryConfig(next);
+                                saveMemoryConfig(next, configTargetCharacterId);
                             }} />
                         </div>
                     </div>
@@ -1162,7 +1229,7 @@ export function MemoryBankPage({
                             <Toggle checked={config.autoBuildCoreEnabled ?? true} onChange={(v) => {
                                 const next = { ...config, autoBuildCoreEnabled: v };
                                 setConfig(next);
-                                saveMemoryConfig(next);
+                                saveMemoryConfig(next, configTargetCharacterId);
                             }} />
                         </div>
                     </div>
@@ -1176,7 +1243,7 @@ export function MemoryBankPage({
                             <Toggle checked={config.vectorRecallEnabled ?? true} onChange={(v) => {
                                 const next = { ...config, vectorRecallEnabled: v };
                                 setConfig(next);
-                                saveMemoryConfig(next);
+                                saveMemoryConfig(next, configTargetCharacterId);
                             }} />
                         </div>
                     </div>

@@ -67,7 +67,17 @@ export function buildLifeScenePromptContext(state: VirtualLifeState, scene: Life
     ...scene.participants.filter(participant => participant.ownerType === "character" && location?.characterHabits?.[participant.ownerId]).map(participant => `角色 ${participant.ownerId} 在此地点的习惯：${location!.characterHabits![participant.ownerId]}`),
     "地点描写、空间布局和道具是持续场景的固定环境事实；角色可以基于这些细节行动，除非用户明确修改，不要随意重置或凭空替换。",
     "参与者当前活动：",
-    ...scene.participants.map(participant => `- ${participant.ownerType} ${participant.ownerId}：${participant.activity || "当前活动未知"}；对玩家的认知：${participant.awarenessByActorId.player || "尚未判定"}`),
+    ...scene.participants.map(participant => {
+      const actor = participant.ownerType === "character"
+        ? state.actorStates.find(item => item.ownerType === "character" && item.ownerId === participant.ownerId)
+        : undefined;
+      const awakeUntil = actor?.sceneAwakeUntil ? Date.parse(actor.sceneAwakeUntil) : Number.NaN;
+      const awakeForScene = participant.ownerType === "character"
+        && Number.isFinite(awakeUntil)
+        && awakeUntil > Date.now()
+        && /睡眠|睡觉|睡着|入睡|午休/.test(participant.activity || "");
+      return `- ${participant.ownerType} ${participant.ownerId}：${awakeForScene ? "已被现场互动叫醒，暂时保持清醒（原睡眠日程未改写）" : (participant.activity || "当前活动未知")}；对玩家的认知：${participant.awarenessByActorId.player || "尚未判定"}`;
+    }),
     viewerId ? "【角色自己的近期行程与承诺（仅用于内部决策，不要主动把整张行程表念给玩家）】" : "",
     viewerNow ? `角色当前虚拟时间：${viewerNow.toLocaleString("zh-CN")}` : "",
     ...upcomingSchedule.map(slot => `- ${new Date(slot.startAt).toLocaleString("zh-CN")}–${new Date(slot.endAt).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false})}：${slot.title}；地点：${slot.plannedLocationName || "未确定"}；来源：${slot.source}${slot.source === "manual" ? "（玩家手动安排，优先尊重）" : slot.source === "character-tool" ? "（角色主动调整）" : ""}`),

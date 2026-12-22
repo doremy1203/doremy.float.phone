@@ -5,6 +5,10 @@ import type { Character } from "./character-types";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { previewMessagesForApi, sendLLMRequest, ChatEngineError } from "./chat-engine";
 import { assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
+import { loadMemoryConfig } from "./memory-storage";
+import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
+import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
+import { prepareShortTermContext } from "./short-term-assembler";
 import { MacroEngine } from "./macro-engine";
 import { normalizeUserNameToMacro } from "./user-macro";
 import {
@@ -333,6 +337,22 @@ function findGuestContext(context: InterviewContext, characterId: string): Inter
   return context.guests.find((guest) => guest.character.id === characterId) || context.primaryGuest;
 }
 
+async function buildInterviewGuestMemoryContext(characterId: string, activationContext: string, userName: string) {
+  const prepared = prepareShortTermContext(characterId, INTERVIEW_MAGAZINE_APP_ID, { history: [], userName });
+  const combinedActivation = [activationContext, prepared.wbActivationContext].filter(Boolean).join("\n").trim();
+  const memConfig = loadMemoryConfig(characterId);
+  const [longTerm, core] = await Promise.all([
+    retrieveMemoriesForPrompt(characterId, combinedActivation, memConfig).catch(() => []),
+    retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => []),
+  ]);
+  return {
+    prepared,
+    activationContext: combinedActivation,
+    longTermMemories: formatLongTermMemories(longTerm),
+    coreMemories: formatCoreMemories(core),
+  };
+}
+
 function resolveTargetGuest(context: InterviewContext, rawTarget?: string, fallbackCharacterId?: string): InterviewGuestContext {
   const target = rawTarget?.trim();
   if (target) {
@@ -551,6 +571,11 @@ export async function generateCharacterInterviewAnswer(params: {
     .filter((message) => message.role === "character" && (!message.speakerCharacterId || message.speakerCharacterId === guest.character.id))
     .map((message) => message.content)
     .join("\n\n");
+  const memoryContext = await buildInterviewGuestMemoryContext(
+    guest.character.id,
+    `${params.theme}\n${params.question}\n${transcript}`,
+    context.userName,
+  );
 
   const llmMessages = assemblePromptPayload({
     character: guest.character,
@@ -561,7 +586,11 @@ export async function generateCharacterInterviewAnswer(params: {
     userIdentity: context.userIdentity,
     appId: INTERVIEW_MAGAZINE_APP_ID,
     appTags: ["interview_magazine", "answer"],
-    worldBookActivationContext: `${params.theme}\n${params.question}\n${transcript}`,
+    worldBookActivationContext: memoryContext.activationContext,
+    longTermMemories: memoryContext.longTermMemories,
+    coreMemories: memoryContext.coreMemories,
+    recentBlocks: memoryContext.prepared.recentBlocks,
+    unifiedRecentItems: memoryContext.prepared.unifiedRecentItems,
     interviewTheme: params.theme,
     interviewHostName: INTERVIEW_MAGAZINE_HOST_NAME,
     interviewGuests: context.guestListText,
@@ -723,6 +752,12 @@ export async function previewInterviewMagazinePromptPayload(params: {
 
   const guest = context.primaryGuest;
   const transcriptText = formatInterviewTranscript(transcript, context.character.name, context.userName, getCharacterNameMap(context));
+  const previewQuestion = params.question || "请谈谈你此刻最想回应的问题。";
+  const memoryContext = await buildInterviewGuestMemoryContext(
+    guest.character.id,
+    `${params.theme}\n${previewQuestion}\n${transcriptText}`,
+    context.userName,
+  );
   const llmMessages = assemblePromptPayload({
     character: guest.character,
     history: [],
@@ -732,7 +767,11 @@ export async function previewInterviewMagazinePromptPayload(params: {
     userIdentity: context.userIdentity,
     appId: INTERVIEW_MAGAZINE_APP_ID,
     appTags: ["interview_magazine", "answer"],
-    worldBookActivationContext: `${params.theme}\n${params.question || "请谈谈你此刻最想回应的问题。"}\n${transcriptText}`,
+    worldBookActivationContext: memoryContext.activationContext,
+    longTermMemories: memoryContext.longTermMemories,
+    coreMemories: memoryContext.coreMemories,
+    recentBlocks: memoryContext.prepared.recentBlocks,
+    unifiedRecentItems: memoryContext.prepared.unifiedRecentItems,
     interviewTheme: params.theme,
     interviewHostName: INTERVIEW_MAGAZINE_HOST_NAME,
     interviewGuests: context.guestListText,

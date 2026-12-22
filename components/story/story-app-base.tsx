@@ -1747,6 +1747,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
         memorySettings,
       },
       writeBranchMemory: memorySettings.writeBranchMemory,
+      writeLongTermMemory: memorySettings.writeLongTermMemory,
+      writeCoreMemory: memorySettings.writeCoreMemory,
       memoryCharacters: memoryCharacterIds
         .map((id) => characters.find((character) => character.id === id))
         .filter((item): item is NonNullable<typeof item> => Boolean(item))

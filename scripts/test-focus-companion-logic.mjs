@@ -34,7 +34,8 @@ function extractFn(name) {
 const FN = ['cfg', 'sdk', 'pad2', 'fmtDur', 'canGenWall', 'wallMode', 'wlParseVerdict',
   'activeWlPasses', 'wlTrust', 'wlTrustAdd', 'scheduleWlCheckin', 'cancelWlCheckinNative',
   'scheduleAlarm', 'scheduleMorning', 'bookSystemAlarm', 'bookSystemAlarmForAppt',
-  'apptTimesOf', 'apptAdvance', 'apptGap', 'apptMaxNudge', 'sessionEndAt', 'dkey', 'lockDraftTimes'];
+  'apptTimesOf', 'apptAdvance', 'apptGap', 'apptMaxNudge', 'sessionEndAt', 'dkey', 'lockDraftTimes',
+  'onAway', 'issueWlPassByCharacter', 'revokeWlPassByCharacter'];
 const src = FN.map(extractFn).join('\n\n');
 
 const TASKS = [], ALARMS = [], DBU = [], TL = [], TOASTS = [];
@@ -156,6 +157,85 @@ run(`scheduleAlarm({ time: '07:30', charId: 'c1' })`).then(() => {}).catch(() =>
   run(`S.draft.lockEnd = '06:00';`);
   const lock2 = run(`lockDraftTimes()`);
   T('跨夜 22:00→次日 06:00 = 480 分钟', lock2 && lock2.endAt - lock2.startAt === 8 * 3600000, lock2 ? String((lock2.endAt - lock2.startAt) / 60000) : 'null');
+
+  console.log('== 10. 离开判定 onAway（白名单 / 空轨迹 / 写明原因） ==');
+  await run(`
+    (function () {
+      var A = { traces: [], msgs: [], sheets: [], punish: 0 };
+      globalThis.__away = A;
+      S.settings = { punishEnabled: true, punishTrigger: { leave: true }, graceSec: 8, lockedApps: [] };
+      S.session = { status: 'running', charIds: ['c1'] };
+      lockedAppsFor = () => ['com.dict'];
+      pushMsg = (s, r, t) => A.msgs.push(String(t));
+      saveSession = async () => {};
+      render = () => {};
+      bumpSelfTasks = () => {};
+      coinDeductFor = async () => {};
+      assistLevelFor = () => 'L2';
+      pickOneChar = () => 'c1';
+      charName = () => '小满';
+      syncTimeline = async () => {};
+      triggerPunish = async () => { A.punish = (A.punish || 0) + 1; };
+      askAwayExcuse = (v, sec, reason) => A.sheets.push(String(reason || ''));
+      API.device.foregroundTrace = async () => ({ ok: true, packages: A.traces });
+      API.device.notify = async () => ({ ok: true });
+    })();
+  `);
+  const awayCase = async (sec, traces) => {
+    sandbox.__away.traces = traces; sandbox.__away.msgs = []; sandbox.__away.sheets = [];
+    await run(`S.session.violations = []; lastAwayHandled = 0; onAway(${sec}, Date.now() - ${sec} * 1000)`);
+    return { violations: sandbox.S.session.violations || [], msgs: sandbox.__away.msgs, sheets: sandbox.__away.sheets };
+  };
+  const onlyDesktop = await awayCase(90, [{ package: 'app.floatphone.shell', label: 'Float' }, { package: 'com.hihonor.android.launcher', label: '桌面' }]);
+  T('只用了 Float 和桌面 → 不算违规', onlyDesktop.violations.length === 0 && /没有打开白名单外的应用/.test(onlyDesktop.msgs[0] || ''), onlyDesktop.msgs[0]);
+  const emptyTrace = await awayCase(300, []);
+  T('轨迹为空（熄屏 / 锁屏没开应用）→ 不算违规', emptyTrace.violations.length === 0, emptyTrace.msgs[0]);
+  const whitelisted = await awayCase(120, [{ package: 'app.floatphone.shell', label: 'Float' }, { package: 'com.dict', label: '欧路词典' }]);
+  T('只去过白名单应用 → 不算违规', whitelisted.violations.length === 0 && /欧路词典/.test(whitelisted.msgs[0] || ''), whitelisted.msgs[0]);
+  const leaked = await awayCase(90, [{ package: 'app.floatphone.shell', label: 'Float' }, { package: 'com.xhs', label: '小红书' }]);
+  T('混进白名单外的应用 → 记一次违规', leaked.violations.length === 1);
+  T('违规记录里写明是哪个应用', /小红书/.test(leaked.violations[0] && leaked.violations[0].detail), leaked.violations[0] && leaked.violations[0].detail);
+  T('申诉弹窗拿到同一个原因', leaked.sheets.length === 1 && /小红书/.test(leaked.sheets[0]), leaked.sheets[0]);
+  await run(`API.device.foregroundTrace = async () => ({ ok: false, needPermission: 'usage_stats', packages: [] })`);
+  const unreadable = await awayCase(90, []);
+  T('读不到应用记录 → 仍记违规，但写明是缺权限', unreadable.violations.length === 1 && /使用情况访问/.test(unreadable.violations[0].detail), unreadable.violations[0] && unreadable.violations[0].detail);
+  await run(`API.device.foregroundTrace = async () => ({ ok: true, packages: [{ package: 'com.xhs', label: '小红书' }] })`);
+  const withinGrace = await awayCase(5, [{ package: 'com.xhs', label: '小红书' }]);
+  T('宽限时间内 → 不记违规', withinGrace.violations.length === 0);
+
+  console.log('== 11. 角色签发 / 作废通行证 ==');
+  await run(`
+    (function () {
+      var P = { locks: [] };
+      globalThis.__pass = P;
+      S.settings = { wlTrust: 0, wlCheckin: null };
+      S.draft = { appList: [{ package: 'com.xhs', label: '小红书' }, { package: 'com.dict', label: '欧路词典' }] };
+      S.session = { status: 'running' }; S.sessions = [];
+      S.wlPassesLoaded = true; S.wlPasses = [];
+      loadAll = async () => {};
+      scheduleWlCheckin = () => {};
+      cancelWlCheckinNative = () => {};
+      syncLockNow = () => P.locks.push(S.wlPasses.filter(p => p.status === 'active').map(p => p.package).join('|'));
+      API.device.lockStatus = async () => ({ ok: true, running: true });
+    })();
+  `);
+  const lastLock = () => sandbox.__pass.locks[sandbox.__pass.locks.length - 1];
+  const issued = await run(`issueWlPassByCharacter('小红书', 20, '查资料', 'c1')`);
+  T('按应用名签发通行证（带包名、20 分钟）', issued && issued.ok && issued.package === 'com.xhs' && issued.minutes === 20 && !issued.extended, JSON.stringify(issued));
+  T('签发后立刻重推看守锁白名单', lastLock() === 'com.xhs', sandbox.__pass.locks.join(' / '));
+  const before = sandbox.S.wlPasses[0].expireAt;
+  const extended = await run(`issueWlPassByCharacter('小红书', undefined, '', 'c1')`);
+  T('同一应用再签发 = 延长（默认 15 分钟）', extended && extended.ok && extended.extended && extended.expireAt >= before + 15 * 60000, JSON.stringify(extended));
+  T('延长不新建重复通行证', sandbox.S.wlPasses.filter(p => p.status === 'active').length === 1);
+  const revoked = await run(`revokeWlPassByCharacter('小红书')`);
+  T('作废后看守锁白名单收回', revoked && revoked.ok && sandbox.S.wlPasses.every(p => p.status !== 'active') && lastLock() === '', JSON.stringify(revoked));
+  const nothing = await run(`revokeWlPassByCharacter('小红书')`);
+  T('没有生效中的通行证 → 作废失败并说明', nothing && nothing.ok === false && /没有找到/.test(nothing.error), JSON.stringify(nothing));
+  const unknown = await run(`issueWlPassByCharacter('不存在的应用', 10, '', 'c1')`);
+  T('找不到应用 → 不签发', unknown && unknown.ok === false && /没找到/.test(unknown.error), JSON.stringify(unknown));
+  await run(`S.session = null; API.device.lockStatus = async () => ({ ok: true, running: false })`);
+  const idle = await run(`issueWlPassByCharacter('欧路词典', 10, '', 'c1')`);
+  T('没在专注、看守锁也没在跑 → 用不着通行证', idle && idle.ok === false, JSON.stringify(idle));
 
   console.log('\\n结果: PASS ' + pass + ' / FAIL ' + fail);
   process.exit(fail ? 1 : 0);

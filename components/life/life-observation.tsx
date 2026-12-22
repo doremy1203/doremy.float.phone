@@ -9,7 +9,8 @@ import { loadApiConfigs, resolveAuxiliaryApiConfig, loadImageGenerationSettings 
 import { kvGet, kvSet, hydrateKvDb } from "@/lib/kv-db";
 import { getActorClock, resolveActorLifeNow } from "@/lib/life/life-runtime";
 import { loadVirtualLifeState } from "@/lib/life/life-storage";
-import { generateImageFromConfiguredApi } from "@/lib/image-generation-service";
+import { generateImageFromConfiguredApi, previewImageGeneration } from "@/lib/image-generation-service";
+import { LifeImageComposeDialog } from "@/components/life/life-image-compose-dialog";
 import { loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import type { LifeScheduleSlot, LifeTimelineEntry } from "@/lib/life/life-types";
 import { recordLifeDiagnostic } from "@/lib/life/life-diagnostics";
@@ -98,6 +99,8 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [imageBusyId, setImageBusyId] = useState<string | null>(null);
+  // 手动配图先过「生成前确认」弹窗。
+  const [imageCompose, setImageCompose] = useState<{ entryId: string; prompt: string; participantIds: string[] } | null>(null);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState("");
   const busyRef = useRef(new Set<string>());
@@ -328,22 +331,50 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
       updateData(current => ({ ...current, characters: { ...current.characters, [character.id]: { ...config, coveredUntil: start } } }));
     }
   };
-  const generateEntryImage = async (entry: ObservationEntry) => {
+  /** 观察记录配图实际发给生图服务的请求；用户在确认弹窗里改过时严格按勾选的出镜人。 */
+  const buildEntryImageRequest = (entry: ObservationEntry, override?: { prompt: string; participantIds: string[] }) => {
+    if (override) {
+      const participantIds = override.participantIds.filter((id, index, ids) => ids.indexOf(id) === index && (id === "__user__" || characters.some(character => character.id === id)));
+      const characterIds = participantIds.filter(id => id !== "__user__");
+      return { description: override.prompt.trim(), characterId: characterIds[0], characterIds, participantIds, appId: "life" as const, strictParticipants: true as const };
+    }
+    return {
+      description: [
+        "根据以下生活观察记录生成一张写实感/插画感的单帧生活场景图。画面只呈现一个连续场景，不要拼贴、漫画分格、字幕或水印。角色外观应尽量遵循角色卡与已配置的角色参考图。",
+        "角色：" + entry.characterName,
+        "生活时间：" + fmt(entry.fromAt) + " 至 " + fmt(entry.toAt),
+        "生活记录：\n" + renderUserNameMacro(stripSourceAnnotations(entry.content), userDisplayName).slice(0, 5000),
+        "请优先选择记录中最有画面感的一个片段，保持人物动作、地点、光线和氛围与文字一致。",
+      ].join("\n\n"),
+      characterId: entry.characterId,
+      appId: "life" as const,
+    };
+  };
+  const openEntryImageCompose = (entry: ObservationEntry) => {
+    if (imageBusyId) return;
+    if (!loadImageGenerationSettings().enabled) { tell("请先到「系统设置 → 图像生成 API」启用并配置生图服务。"); return; }
+    setImageCompose({ entryId: entry.id, prompt: buildEntryImageRequest(entry).description, participantIds: entry.characterId ? [entry.characterId] : [] });
+  };
+  const imageComposePreview = imageCompose
+    ? (() => {
+      const entry = data.entries.find(item => item.id === imageCompose.entryId);
+      return entry ? previewImageGeneration(buildEntryImageRequest(entry, { prompt: imageCompose.prompt, participantIds: imageCompose.participantIds })) : null;
+    })()
+    : null;
+  const confirmImageCompose = async () => {
+    const compose = imageCompose;
+    if (!compose || !compose.prompt.trim()) return;
+    const entry = data.entries.find(item => item.id === compose.entryId);
+    setImageCompose(null);
+    if (entry) await generateEntryImage(entry, { prompt: compose.prompt, participantIds: compose.participantIds });
+    else tell("这条生活记录已经不存在，图片没有生成。");
+  };
+  const generateEntryImage = async (entry: ObservationEntry, override?: { prompt: string; participantIds: string[] }) => {
     if (imageBusyId) return;
     if (!loadImageGenerationSettings().enabled) { tell("请先到「系统设置 → 图像生成 API」启用并配置生图服务。"); return; }
     setImageBusyId(entry.id);
     try {
-      const result = await generateImageFromConfiguredApi({
-        description: [
-          "根据以下生活观察记录生成一张写实感/插画感的单帧生活场景图。画面只呈现一个连续场景，不要拼贴、漫画分格、字幕或水印。角色外观应尽量遵循角色卡与已配置的角色参考图。",
-          "角色：" + entry.characterName,
-          "生活时间：" + fmt(entry.fromAt) + " 至 " + fmt(entry.toAt),
-          "生活记录：\n" + renderUserNameMacro(stripSourceAnnotations(entry.content), userDisplayName).slice(0, 5000),
-          "请优先选择记录中最有画面感的一个片段，保持人物动作、地点、光线和氛围与文字一致。",
-        ].join("\n\n"),
-        characterId: entry.characterId,
-        appId: "life",
-      });
+      const result = await generateImageFromConfiguredApi(buildEntryImageRequest(entry, override));
       if (!result) throw new Error("生图服务没有返回图片，请检查 API 配置。");
       updateData(current => ({ ...current, entries: current.entries.map(item => item.id === entry.id ? { ...item, imageMediaRef: result.mediaRef, imagePrompt: result.prompt } : item) }));
       tell("已为这段生活记录生成场景图。");
@@ -365,7 +396,8 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
     if (selectedCharacter) window.setTimeout(() => void generateForCharacter(selectedCharacter, true), 50);
   };
 
-  return <section hidden={!active} className="min-w-0 max-w-full space-y-4 break-words [overflow-wrap:anywhere]">
+  return <>
+    <section hidden={!active} className="min-w-0 max-w-full space-y-4 break-words [overflow-wrap:anywhere]">
     <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
       <div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[var(--life-accent)]">Life Observer</p><h2 className="mt-1 text-xl font-semibold text-stone-800">观察 TA 的生活</h2><p className="mt-1 max-w-2xl text-sm leading-relaxed text-stone-500">从角色自己的行程与已记录事件出发，补写你没有亲眼看到的生活片段。</p></div>
       <button type="button" onClick={() => setSettingsOpen(value => !value)} className="inline-flex items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"><Settings2 size={16}/>观察设置</button>
@@ -406,12 +438,26 @@ export function LifeObservation({ characters, active = false, onNotice }: { char
          <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-stone-100 bg-white/80 p-3"><div className="min-w-0"><p className="text-sm font-medium text-stone-700">自动生活描写</p><p className="mt-0.5 text-xs text-stone-500">每隔设定时间生成；仅应用前台运行。</p></div><input type="checkbox" aria-label="开启该角色自动生活描写" checked={selectedConfig?.enabled ?? false} onChange={event => updateData(current => ({ ...current, characters: { ...current.characters, [selectedCharacter.id]: { ...(current.characters[selectedCharacter.id] ?? { intervalMinutes: 180 }), enabled: event.target.checked } } }))}/></div>
       </article>
       {busyId === selectedCharacter.id && <div className="rounded-xl bg-white/80 p-3 text-sm text-stone-600">正在生成…</div>}
-      {selectedEntries.map(entry => <article key={entry.id} className="rounded-2xl border border-stone-200/70 bg-white/85 p-4 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2"><div className="flex items-center gap-2 text-xs font-semibold text-[var(--life-accent)]"><BookOpen size={15}/>{entry.eventTime || (fmt(entry.fromAt) + " — " + fmt(entry.toAt))}{entry.sourceNote && <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-normal text-stone-500">{entry.sourceNote}</span>}</div><div className="flex items-center gap-3"><button type="button" disabled={imageBusyId === entry.id} onClick={() => void generateEntryImage(entry)} className="inline-flex items-center gap-1 text-xs text-[var(--life-accent)] disabled:opacity-50"><ImagePlus size={14}/>{imageBusyId === entry.id ? "正在生成…" : entry.imageMediaRef ? "重新生成场景图" : "生成场景图"}</button><button type="button" onClick={() => regenerateEntry(entry)} className="text-xs text-stone-500 hover:text-[var(--life-accent)]">重新生成这段</button><button type="button" onClick={() => deleteEntry(entry.id)} className="text-xs text-stone-400 hover:text-red-600">删除</button></div></div><div className="mt-3 border-l-2 border-[var(--life-accent)]/35 pl-3"><h3 className="font-serif text-base font-semibold text-stone-800">{entry.title || "生活片段"}</h3>{(entry.locationName || entry.people?.length) && <p className="mt-1 text-[11px] text-stone-500">{entry.locationName ? "地点：" + entry.locationName : ""}{entry.locationName && entry.people?.length ? " · " : ""}{entry.people?.length ? "人物：" + entry.people.map(person => renderUserNameMacro(person, userDisplayName)).join("、") : ""}</p>}<p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-stone-700">{renderUserNameMacro(stripSourceAnnotations(entry.content), userDisplayName)}</p></div>{entry.imageMediaRef && (imageUrls[entry.id] ? <img src={imageUrls[entry.id]} alt={entry.characterName + "的生活场景图"} className="mt-3 max-h-[420px] w-full rounded-xl object-contain bg-stone-100"/> : <p className="mt-3 text-xs text-stone-400">正在读取图片…</p>)}</article>)}
+      {selectedEntries.map(entry => <article key={entry.id} className="rounded-2xl border border-stone-200/70 bg-white/85 p-4 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2"><div className="flex items-center gap-2 text-xs font-semibold text-[var(--life-accent)]"><BookOpen size={15}/>{entry.eventTime || (fmt(entry.fromAt) + " — " + fmt(entry.toAt))}{entry.sourceNote && <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-normal text-stone-500">{entry.sourceNote}</span>}</div><div className="flex items-center gap-3"><button type="button" disabled={imageBusyId === entry.id} onClick={() => openEntryImageCompose(entry)} className="inline-flex items-center gap-1 text-xs text-[var(--life-accent)] disabled:opacity-50"><ImagePlus size={14}/>{imageBusyId === entry.id ? "正在生成…" : entry.imageMediaRef ? "重新生成场景图" : "生成场景图"}</button><button type="button" onClick={() => regenerateEntry(entry)} className="text-xs text-stone-500 hover:text-[var(--life-accent)]">重新生成这段</button><button type="button" onClick={() => deleteEntry(entry.id)} className="text-xs text-stone-400 hover:text-red-600">删除</button></div></div><div className="mt-3 border-l-2 border-[var(--life-accent)]/35 pl-3"><h3 className="font-serif text-base font-semibold text-stone-800">{entry.title || "生活片段"}</h3>{(entry.locationName || entry.people?.length) && <p className="mt-1 text-[11px] text-stone-500">{entry.locationName ? "地点：" + entry.locationName : ""}{entry.locationName && entry.people?.length ? " · " : ""}{entry.people?.length ? "人物：" + entry.people.map(person => renderUserNameMacro(person, userDisplayName)).join("、") : ""}</p>}<p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-stone-700">{renderUserNameMacro(stripSourceAnnotations(entry.content), userDisplayName)}</p></div>{entry.imageMediaRef && (imageUrls[entry.id] ? <img src={imageUrls[entry.id]} alt={entry.characterName + "的生活场景图"} className="mt-3 max-h-[420px] w-full rounded-xl object-contain bg-stone-100"/> : <p className="mt-3 text-xs text-stone-400">正在读取图片…</p>)}</article>)}
       {!selectedEntries.length && busyId !== selectedCharacter.id && <p className="rounded-2xl bg-white/70 p-5 text-sm text-stone-500">暂无记录</p>}
       <div className="flex flex-wrap gap-2"><button type="button" onClick={() => clearCharacter(selectedCharacter.id)} className="rounded-xl border border-red-100 bg-white px-3 py-2 text-xs text-red-600">清空该角色全部记录</button><button type="button" onClick={() => setSelectedId(null)} className="rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs text-stone-600">返回角色列表</button></div>
     </div>}
     {notice && <div role="status" className="rounded-xl border border-stone-200 bg-white/80 px-3 py-2 text-sm text-stone-600">{notice}<button type="button" onClick={() => setNotice("")} className="ml-2 text-stone-400">×</button></div>}
-  </section>;
+  </section>
+    {imageCompose && <LifeImageComposeDialog
+      title="生活记录配图"
+      confirmLabel="确认生成"
+      prompt={imageCompose.prompt}
+      onPromptChange={value => setImageCompose(current => current ? { ...current, prompt: value } : current)}
+      participantIds={imageCompose.participantIds}
+      onParticipantIdsChange={value => setImageCompose(current => current ? { ...current, participantIds: value } : current)}
+      fullPrompt={imageComposePreview?.prompt ?? ""}
+      referenceLabels={imageComposePreview?.referenceLabels ?? []}
+      busy={Boolean(imageBusyId)}
+      onCancel={() => setImageCompose(null)}
+      onConfirm={() => void confirmImageCompose()}
+    />}
+  </>;
 }
 /**
  * 把角色回合顺带产出的【当前现场描述】写进生活观察记录（同一次调用，零额外 token）。

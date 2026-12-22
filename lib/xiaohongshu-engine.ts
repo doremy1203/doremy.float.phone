@@ -1080,7 +1080,7 @@ async function resolveCharacterAssemblerInput(
     .filter(Boolean) as RegexConfig[];
   const userIdentity = resolveUserIdentity(characterId, "chat");
   const prepared = prepareShortTermContext(characterId, "xiaohongshu");
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(characterId);
   const [memories, coreMemories] = await Promise.all([
     retrieveMemoriesForPrompt(characterId, prepared.wbActivationContext, memConfig).catch(() => []),
     retrieveCoreMemoriesForPrompt(characterId, memConfig).catch(() => []),

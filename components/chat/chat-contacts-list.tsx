@@ -15,6 +15,7 @@ import {
     type FriendRequest,
 } from "@/lib/friend-request-storage";
 import { handleAcceptFriendRequest, triggerRejectReaction } from "@/lib/friend-request-engine";
+import { FriendRequestPage } from "./friend-request-page";
 import { PageShell } from "@/components/ui/page-shell";
 import { pinyin } from "pinyin-pro";
 import { kvSet } from "@/lib/kv-db";
@@ -45,6 +46,7 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
     const [latestPost, setLatestPost] = useState<Record<string, string>>({});
     const [pendingRequests, setPendingRequests] = useState<FriendRequest[]>([]);
     const [showRequestList, setShowRequestList] = useState(false);
+    const [showFriendRequestPage, setShowFriendRequestPage] = useState(false);
     const [selectedRequest, setSelectedRequest] = useState<FriendRequest | null>(null);
     const [isProcessing, setIsProcessing] = useState(false);
     const [isAddFriendOpen, setIsAddFriendOpen] = useState(false);
@@ -227,7 +229,7 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
                 <div className="mb-3 mt-3">
                     <div
                         className="minimal-list-item"
-                        onClick={() => pendingRequests.length > 0 && setShowRequestList(true)}
+                        onClick={() => setShowFriendRequestPage(true)}
                     >
                         <div className="w-[48px] h-[48px] rounded-full bg-[var(--c-action-blue,#246bfd)] flex items-center justify-center shrink-0">
                             <svg width={24} height={24} viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
@@ -571,6 +573,17 @@ export function ChatContactsList({ onCloseApp, onSelectSession, onSelectMascot, 
                 </PageShell>
                 </div>
                 </div>
+            )}
+
+            {showFriendRequestPage && (
+                <FriendRequestPage
+                    onBack={() => { setShowFriendRequestPage(false); refresh(); }}
+                    onOpenChat={(session) => {
+                        setShowFriendRequestPage(false);
+                        refresh();
+                        onSelectSession(session);
+                    }}
+                />
             )}
         </div>
     );

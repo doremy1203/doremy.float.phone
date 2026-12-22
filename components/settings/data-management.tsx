@@ -569,6 +569,16 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     if (importedCount === 0 && result.errors.length > 0) {
       throw new Error(`导入失败：${result.errors[0]}`);
     }
+    // 旧备份可能把旧 zip 版「互动衣橱」的记录带回来：立刻并入内置版并去掉重复入口。
+    try {
+      const { syncInteractiveWardrobeAfterBackupImport } = await import("@/lib/builtin-apps/wardrobe-builtin");
+      await syncInteractiveWardrobeAfterBackupImport();
+    } catch { /* 合并不影响其他数据导入 */ }
+    // 导入直接写 IndexedDB：同步一次内存里的聊天缓存，防止旧缓存把导入的会话写没。
+    try {
+      const { rehydrateChatStorageFromDb } = await import("@/lib/chat-storage");
+      await rehydrateChatStorageFromDb();
+    } catch { /* 刷新失败不影响其他数据导入 */ }
     setPendingImport(null);
     const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}`;
     const errorNote = result.errors.length > 0
@@ -706,7 +716,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               <span className="menu-label">本机自动备份</span>
               <span className="menu-desc">
                 {shellAvailable
-                  ? `自动生成完整备份并保存到手机 Download 目录（ai-phone-backup-auto-*.zip），只保留最近 ${autoBackup.keep} 份。`
+                  ? autoBackup.triggerMode === "activity"
+                    ? `按活动次数触发：累计产生 ${autoBackup.activityCount} 次聊天消息 + AI 调用后自动生成完整备份（后台运行也计数），保存到手机 Download 目录，只保留最近 ${autoBackup.keep} 份。`
+                    : autoBackup.triggerMode === "time"
+                      ? `按时间间隔触发：距上次备份超过 ${autoBackup.intervalHours} 小时后自动生成完整备份，保存到手机 Download 目录，只保留最近 ${autoBackup.keep} 份。`
+                      : `按前台使用时长触发（切后台 / 锁屏不计时）：累计使用 ${autoBackup.activeMinutes} 分钟后自动生成完整备份，保存到手机 Download 目录，只保留最近 ${autoBackup.keep} 份。`
                   : "需要在 Float 悬浮壳 App 内使用；浏览器环境请用下方导出备份。"}
               </span>
             </div>
@@ -716,15 +730,47 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           </div>
           <div className="data-cloud-options">
             <label className="data-cloud-field">
-              <span className="menu-desc ml-1">备份间隔</span>
-              <Select value={String(autoBackup.intervalHours)} onChange={(event) => updateAutoBackup({ intervalHours: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
-                <option value="6">每 6 小时</option>
-                <option value="12">每 12 小时</option>
-                <option value="24">每天</option>
-                <option value="72">每 3 天</option>
-                <option value="168">每周</option>
+              <span className="menu-desc ml-1">触发方式</span>
+              <Select value={autoBackup.triggerMode} onChange={(event) => updateAutoBackup({ triggerMode: event.target.value as AutoBackupState["triggerMode"] })} disabled={!shellAvailable || !autoBackup.enabled}>
+                <option value="activity">按消息 + AI 调用次数</option>
+                <option value="time">按时间间隔</option>
+                <option value="active">按前台使用时长</option>
               </Select>
             </label>
+            {autoBackup.triggerMode === "activity" ? (
+              <label className="data-cloud-field">
+                <span className="menu-desc ml-1">活动次数阈值</span>
+                <Select value={String(autoBackup.activityCount)} onChange={(event) => updateAutoBackup({ activityCount: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
+                  <option value="30">每累计 30 次活动</option>
+                  <option value="50">每累计 50 次活动</option>
+                  <option value="100">每累计 100 次活动</option>
+                  <option value="200">每累计 200 次活动</option>
+                  <option value="500">每累计 500 次活动</option>
+                </Select>
+              </label>
+            ) : autoBackup.triggerMode === "time" ? (
+              <label className="data-cloud-field">
+                <span className="menu-desc ml-1">备份间隔</span>
+                <Select value={String(autoBackup.intervalHours)} onChange={(event) => updateAutoBackup({ intervalHours: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
+                  <option value="6">每 6 小时</option>
+                  <option value="12">每 12 小时</option>
+                  <option value="24">每天</option>
+                  <option value="72">每 3 天</option>
+                  <option value="168">每周</option>
+                </Select>
+              </label>
+            ) : (
+              <label className="data-cloud-field">
+                <span className="menu-desc ml-1">累计使用多久后备份</span>
+                <Select value={String(autoBackup.activeMinutes)} onChange={(event) => updateAutoBackup({ activeMinutes: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
+                  <option value="15">每使用 15 分钟</option>
+                  <option value="30">每使用 30 分钟</option>
+                  <option value="60">每使用 1 小时</option>
+                  <option value="120">每使用 2 小时</option>
+                  <option value="240">每使用 4 小时</option>
+                </Select>
+              </label>
+            )}
             <label className="data-cloud-field">
               <span className="menu-desc ml-1">保留份数</span>
               <Select value={String(autoBackup.keep)} onChange={(event) => updateAutoBackup({ keep: Number(event.target.value) })} disabled={!shellAvailable || !autoBackup.enabled}>
@@ -746,6 +792,9 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                     : autoBackup.lastBackupAt
                       ? `${formatAutoBackupTime(autoBackup.lastBackupAt)}${autoBackup.lastFile ? ` · ${autoBackup.lastFile}` : ""}`
                       : "还没有备份过"}
+                {autoBackup.enabled && autoBackup.triggerMode === "activity"
+                  ? ` · 当前周期已累计 ${autoBackup.activitySinceBackup} 次活动（消息 ${autoBackup.messagesSinceBackup} 条 / AI 调用 ${autoBackup.aiCallsSinceBackup} 次）`
+                  : ""}
               </span>
             </div>
             <div className="menu-right data-inline-actions">

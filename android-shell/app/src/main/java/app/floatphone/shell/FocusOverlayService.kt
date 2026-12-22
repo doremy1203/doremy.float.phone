@@ -123,10 +123,61 @@ class FocusOverlayService : Service() {
     }
 
     private fun togglePanel() {
-        expanded = !expanded
-        if (expanded) rebuildPanel(runCatching { JSONArray(lastTasksJson) }.getOrElse { JSONArray() })
-        else panel?.let { runCatching { windowManager.removeView(it) } }
-        if (!expanded) panel = null
+        if (expanded) dismissPanel()
+        else {
+            expanded = true
+            rebuildPanel(runCatching { JSONArray(lastTasksJson) }.getOrElse { JSONArray() })
+        }
+    }
+
+    /** 收起任务面板。面板自带「收起」按钮、点面板外面也会收起，不必再点胶囊。 */
+    private fun dismissPanel() {
+        expanded = false
+        panel?.let { runCatching { windowManager.removeView(it) } }
+        panel = null
+    }
+
+    /**
+     * 面板贴着胶囊摆：优先放胶囊正下方，下方放不下就放上方。
+     * 胶囊被拖到哪儿、或者被系统状态栏挤到哪儿，面板都跟着它，不会反过来盖住胶囊。
+     */
+    private fun placePanel(params: WindowManager.LayoutParams, panelHeight: Int) {
+        val screen = resources.displayMetrics
+        val location = IntArray(2)
+        val capsule = pill
+        if (capsule == null) {
+            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            params.x = 0
+            params.y = dp(54)
+            return
+        }
+        capsule.getLocationOnScreen(location)
+        val capsuleWidth = if (capsule.width > 0) capsule.width else dp(90)
+        val capsuleHeight = if (capsule.height > 0) capsule.height else dp(34)
+        val gap = dp(8)
+        val below = location[1] + capsuleHeight + gap
+        val above = location[1] - gap - panelHeight
+        val y = when {
+            below + panelHeight <= screen.heightPixels -> below
+            above >= 0 -> above
+            else -> below.coerceIn(0, (screen.heightPixels - panelHeight).coerceAtLeast(0))
+        }
+        // 横向以胶囊为中心，同时不超出屏幕。
+        val capsuleCenterX = location[0] + capsuleWidth / 2
+        val x = (capsuleCenterX - params.width / 2)
+            .coerceIn(dp(8), (screen.widthPixels - params.width - dp(8)).coerceAtLeast(dp(8)))
+        params.gravity = Gravity.TOP or Gravity.LEFT
+        params.x = x
+        params.y = y
+    }
+
+    /** 胶囊被拖动后，把已经展开的面板挪到新位置旁边。 */
+    private fun repositionPanel() {
+        val view = panel ?: return
+        val params = view.layoutParams as? WindowManager.LayoutParams ?: return
+        if (view.height <= 0) return
+        placePanel(params, view.height)
+        runCatching { windowManager.updateViewLayout(view, params) }
     }
 
     private fun rebuildPanel(tasks: JSONArray) {
@@ -147,12 +198,28 @@ class FocusOverlayService : Service() {
             typeface = Typeface.DEFAULT_BOLD
             tag = "remaining"
         })
-        root.addView(TextView(this).apply {
+        // 标题行：左边是阶段名，右边是「收起」——面板不再只能靠再点一次胶囊来关。
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
             text = phaseLabel
             setTextColor(0xFF9FB0D0.toInt())
             textSize = 11f
             setPadding(0, dp(2), 0, dp(8))
-        })
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(TextView(this).apply {
+            text = "收起 ✕"
+            gravity = Gravity.CENTER
+            setTextColor(0xFFC3CFE8.toInt())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            minHeight = dp(36)
+            setPadding(dp(12), dp(4), dp(2), dp(4))
+            setOnClickListener { dismissPanel() }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(header)
         if (tasks.length() == 0) {
             root.addView(TextView(this).apply {
                 text = "这一轮还没有任务"
@@ -195,16 +262,42 @@ class FocusOverlayService : Service() {
             })
         }
         root.addView(TextView(this).apply {
-            text = "点上方胶囊收起 · 勾选会同步到 Float"
+            text = "点胶囊或「收起」关闭 · 勾选会同步到 Float"
             setTextColor(0xFF77839A.toInt())
             textSize = 10f
             setPadding(0, dp(8), 0, 0)
         })
-        val params = overlayParams(
-            width = dp(280),
-            height = WindowManager.LayoutParams.WRAP_CONTENT,
-            y = dp(54),
+        // 面板跟着胶囊摆放：先量出高度，才能判断放胶囊下方还是上方。
+        val screen = resources.displayMetrics
+        val width = dp(280).coerceAtMost((screen.widthPixels - dp(16)).coerceAtLeast(dp(120)))
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
+        val params = overlayParams(
+            width = width,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            y = 0,
+        )
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        placePanel(params, root.measuredHeight)
+        // 点到面板外面也收起；这次触摸仍会交给下面的应用，不会被面板吃掉。
+        root.setOnTouchListener { _, event ->
+            if (event.actionMasked != MotionEvent.ACTION_OUTSIDE) return@setOnTouchListener false
+            // 点在胶囊上的那一下不算「点到外面」：那是胶囊自己的点击，留给它去开/关面板，
+            // 否则同一下点击会先把面板收掉、又被胶囊重新打开。
+            val capsule = pill
+            if (capsule != null) {
+                val at = IntArray(2)
+                capsule.getLocationOnScreen(at)
+                val pad = dp(12)
+                val onCapsule = event.rawX >= at[0] - pad && event.rawX <= at[0] + capsule.width + pad
+                    && event.rawY >= at[1] - pad && event.rawY <= at[1] + capsule.height + pad
+                if (onCapsule) return@setOnTouchListener false
+            }
+            dismissPanel()
+            true
+        }
         runCatching { windowManager.addView(root, params) }
         panel = root
         updateClock()
@@ -240,23 +333,30 @@ class FocusOverlayService : Service() {
         private var downY = 0f
         private var startX = 0
         private var startY = 0
+        private var dragged = false
         override fun onTouch(view: View, event: MotionEvent): Boolean {
             val params = view.layoutParams as? WindowManager.LayoutParams ?: return false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX; downY = event.rawY
                     startX = params.x; startY = params.y
+                    dragged = false
                     return false // 让点击事件继续走
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downX).toInt()
                     val dy = (event.rawY - downY).toInt()
                     if (Math.abs(dx) + Math.abs(dy) > dp(4)) {
+                        dragged = true
                         params.x = startX + dx
                         params.y = startY + dy
                         runCatching { windowManager.updateViewLayout(view, params) }
                     }
                     return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    // 胶囊被拖到新位置后，展开着的面板跟着挪过去，不会反过来盖住胶囊。
+                    if (dragged) repositionPanel()
                 }
             }
             return false

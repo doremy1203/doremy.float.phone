@@ -88,6 +88,8 @@ function normalizeState(value: unknown): VirtualLifeState {
 /** Loads persisted state without generating schedules or advancing anyone's clock. */
 export function loadVirtualLifeState(): VirtualLifeState {
   if (typeof window === "undefined") return createEmptyVirtualLifeState();
+  // 其他模块（工具、聊天提示词等）读取时先冲刷尚未落库的防抖保存，保证读到最新状态。
+  if (pendingLifeSave) flushVirtualLifeState();
   try {
     const raw = kvGet(STORAGE_KEY);
     return raw ? normalizeState(JSON.parse(raw)) : createEmptyVirtualLifeState();
@@ -96,11 +98,65 @@ export function loadVirtualLifeState(): VirtualLifeState {
   }
 }
 
-export function saveVirtualLifeState(state: VirtualLifeState): VirtualLifeState {
+type SaveVirtualLifeStateOptions = {
+  /** 是否派发外部更新事件；本页面主动提交时可传 false 避免自己立刻全量回读解析。 */
+  notify?: boolean;
+  /** 立即落库，不等待防抖；用于关键结构变更或测试。 */
+  immediate?: boolean;
+};
+
+let pendingLifeSave: { state: VirtualLifeState; notify: boolean } | null = null;
+let pendingLifeSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Flush debounced life-state persistence immediately (also wired to pagehide). */
+export function flushVirtualLifeState(): void {
+  if (pendingLifeSaveTimer) {
+    clearTimeout(pendingLifeSaveTimer);
+    pendingLifeSaveTimer = null;
+  }
+  const pending = pendingLifeSave;
+  pendingLifeSave = null;
+  if (!pending || typeof window === "undefined") return;
+  try {
+    kvSet(STORAGE_KEY, JSON.stringify(pending.state));
+    if (pending.notify) {
+      window.dispatchEvent(new CustomEvent("virtual-life-state-updated", { detail: { external: true } }));
+    }
+  } catch {
+    /* storage failures are handled by callers through load fallbacks */
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", flushVirtualLifeState);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushVirtualLifeState();
+    });
+  }
+}
+
+export function saveVirtualLifeState(state: VirtualLifeState, options?: SaveVirtualLifeStateOptions): VirtualLifeState {
   const saved = { ...state, schemaVersion: 1 as const, updatedAt: new Date().toISOString() };
   if (typeof window !== "undefined") {
-    kvSet(STORAGE_KEY, JSON.stringify(saved));
-    window.dispatchEvent(new CustomEvent("virtual-life-state-updated"));
+    const notify = options?.notify !== false;
+    if (options?.immediate) {
+      flushVirtualLifeState();
+      try {
+        kvSet(STORAGE_KEY, JSON.stringify(saved));
+        if (notify) window.dispatchEvent(new CustomEvent("virtual-life-state-updated", { detail: { external: true } }));
+      } catch { /* ignore */ }
+      return saved;
+    }
+    // 生活状态可达数 MB，高频编辑/消息提交不能每次都同步 stringify + 自回读。
+    // 合并成一次延迟写入；外部模块仍通过事件或重新加载拿到最新状态。
+    pendingLifeSave = { state: saved, notify: notify || Boolean(pendingLifeSave?.notify) };
+    if (!pendingLifeSaveTimer) {
+      pendingLifeSaveTimer = setTimeout(() => {
+        pendingLifeSaveTimer = null;
+        flushVirtualLifeState();
+      }, 250);
+    }
   }
   return saved;
 }

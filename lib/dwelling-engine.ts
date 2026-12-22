@@ -57,7 +57,7 @@ async function buildDwellingMessages(
     if (!character) throw new Error("角色不存在");
 
     const userIdentity = resolveUserIdentity(characterId, "dwelling");
-    const memConfig = loadMemoryConfig();
+    const memConfig = loadMemoryConfig(characterId);
     const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "dwelling", {
         userName: userIdentity?.name ?? "用户",
         history: [],

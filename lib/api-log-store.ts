@@ -4,6 +4,7 @@
 // 通用 LLM 调用）共用这份日志，统一在「底层调用大模型日志」面板查看。
 
 import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
+import { noteAutoBackupActivity } from "./auto-backup";
 
 export type DebugInfo = {
     id: string;
@@ -148,5 +149,7 @@ export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
             timestamp: new Date().toISOString(),
         });
         _saveLogs(key, trimLogsForStorage(logs, maxCount, maxSerializedChars));
+        // 一次底层模型调用：给「按活动次数」自动备份计数。
+        noteAutoBackupActivity("ai");
     } catch { /* 日志写入失败不影响主流程 */ }
 }

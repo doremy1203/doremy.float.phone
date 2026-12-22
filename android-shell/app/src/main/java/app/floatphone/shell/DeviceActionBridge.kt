@@ -930,9 +930,14 @@ class DeviceActionBridge(private val context: Context) {
             val ev = UsageEvents.Event()
             val ignored = mutableSetOf(context.packageName, "com.android.systemui")
             runCatching {
-                val home = context.packageManager.resolveActivity(
-                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
-                home?.activityInfo?.packageName?.let { ignored.add(it) }
+                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                // 带桌面入口的包都算「桌面」（默认桌面、最近任务界面、第三方桌面）：
+                // 回桌面不是用户打开了别的应用。只认 resolveActivity 的默认桌面会漏掉
+                // 多任务界面的包，离开判定就会把「只回过桌面」记成违规。
+                context.packageManager.queryIntentActivities(home, 0).forEach { info ->
+                    info.activityInfo?.packageName?.let { ignored.add(it) }
+                }
+                context.packageManager.resolveActivity(home, 0)?.activityInfo?.packageName?.let { ignored.add(it) }
             }
             runCatching {
                 val ime = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
@@ -943,11 +948,20 @@ class DeviceActionBridge(private val context: Context) {
                 dial?.activityInfo?.packageName?.let { ignored.add(it) }
             }
             runCatching { Telephony.Sms.getDefaultSmsPackage(context)?.let { ignored.add(it) } }
+            // 只看能从桌面打开的应用：系统组件的弹窗（权限请求、安装器、后台服务提示）
+            // 不是用户主动打开了别的应用，不该让一次白名单内的离开被记成违规。
+            val launchable = runCatching {
+                context.packageManager.queryIntentActivities(
+                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+                    0,
+                ).mapNotNull { it.activityInfo?.packageName }.toSet()
+            }.getOrDefault(emptySet())
             while (events.hasNextEvent()) {
                 events.getNextEvent(ev)
                 if (ev.eventType != UsageEvents.Event.ACTIVITY_RESUMED) continue
                 val pkg = ev.packageName ?: continue
                 if (pkg in ignored || !seen.add(pkg)) continue
+                if (launchable.isNotEmpty() && pkg !in launchable) continue
                 val label = runCatching {
                     val pm = context.packageManager
                     pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()

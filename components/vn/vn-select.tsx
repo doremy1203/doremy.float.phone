@@ -70,7 +70,7 @@ export function VnSelect({ onClose, onSelect, vnTheme, onThemeChange, onOpenAsse
   };
 
   const openSettings = () => {
-    setEditingPrompt(loadMemoryConfig().vnSummaryPrompt?.trim() || DEFAULT_VN_SUMMARY_PROMPT);
+    setEditingPrompt(loadMemoryConfig(activeId || undefined).vnSummaryPrompt?.trim() || DEFAULT_VN_SUMMARY_PROMPT);
     setExpandedPromptPanel(null);
     setShowSettings(true);
   };
@@ -650,8 +650,8 @@ export function VnSelect({ onClose, onSelect, vnTheme, onThemeChange, onOpenAsse
                 恢复默认提示词
               </button>
               <button type="button" className="vns-settings-action vns-settings-action-primary" onClick={() => {
-                const config = loadMemoryConfig();
-                saveMemoryConfig({ ...config, vnSummaryPrompt: editingPrompt.trim() });
+                const config = loadMemoryConfig(activeId || undefined);
+                saveMemoryConfig({ ...config, vnSummaryPrompt: editingPrompt.trim() }, activeId || undefined);
                 saveVnConfig("bilingualTranslationPrompt", bilingualTranslationPrompt.trim());
                 setShowSettings(false);
               }}>保存</button>

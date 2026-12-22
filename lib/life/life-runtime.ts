@@ -92,9 +92,10 @@ export function resolveActorLocation(
  */
 export function synchronizeCharacterHomeSchedule(
   state: VirtualLifeState,
-  input: { characterId: string; destinationHomeId: string; destinationHomeName: string; now: Date },
+  input: { characterId: string; destinationHomeId: string; destinationHomeName: string; now: Date; previousHomeIds?: string[] },
 ): { state: VirtualLifeState; synchronizedScheduleCount: number } {
   const { characterId, destinationHomeId, destinationHomeName, now } = input;
+  const previousHomeIds = new Set(input.previousHomeIds ?? []);
   const nowMs = now.getTime();
   if (!characterId || !destinationHomeId || !destinationHomeName || !Number.isFinite(nowMs)) {
     return { state, synchronizedScheduleCount: 0 };
@@ -106,6 +107,7 @@ export function synchronizeCharacterHomeSchedule(
     && ["habit", "meal", "free-time"].includes(slot.kind)
     && /回家|在家|居家|家中|家里|家庭|家务|整理房间|打扫房间|睡前/.test(slot.title);
   const isActorResidenceId = (locationId: string) => locationId === "home-" + characterId
+    || previousHomeIds.has(locationId)
     || Boolean(state.locations.find(location => location.id === locationId)?.residents?.includes(characterId));
   const isHomeSlot = (slot: LifeScheduleSlot): boolean => {
     if (slot.source === "manual") return false;
@@ -440,9 +442,15 @@ export function generateWeeklyLifePlan(
       // Migrate only the actor's canonical previous residence or an unresolved
       // legacy "home" label. Other known home IDs are explicit visit destinations.
       const actorOwnPreviousHome = Boolean(plannedId && actorResidenceIds.has(plannedId) && plannedId !== personalHomeId);
+      // 取消同居后居民表里已经没有该角色，旧计划里的 home 不能作为普通拜访保留，
+      // 否则七日日程会继续显示住在玩家家。只修周计划生成的居家时段。
+      const stalePlayerHomeAfterLeavingCohabitation = !livesWithPlayer
+        && personalHomeId !== "home"
+        && slot.source === "weekly-generation"
+        && plannedId === "home";
       return slot.ownerType === "character" && slot.ownerId === ownerId
         && new Date(slot.endAt).getTime() > now
-        && (actorOwnPreviousHome || unresolvedLegacyHome)
+        && (actorOwnPreviousHome || unresolvedLegacyHome || stalePlayerHomeAfterLeavingCohabitation)
         ? { ...slot, plannedLocationId: personalHomeId, plannedLocationName: personalHome.name }
         : slot;
     });

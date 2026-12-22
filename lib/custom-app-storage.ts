@@ -1,4 +1,5 @@
 import { hydrateKvDb, kvGet, kvKeysWithPrefix, kvRemove, kvSet, kvSetAsync, registerDynamicPrefix, registerKvMigration } from "./kv-db";
+import { INTERACTIVE_WARDROBE_OPT_OUT_KEY, INTERACTIVE_WARDROBE_SEEN_KEY, isInteractiveWardrobeAppRecord } from "./builtin-apps/interactive-wardrobe-meta";
 import { deleteMediaRef } from "./media-cache-storage";
 import type {
   CustomAppAsset,
@@ -29,6 +30,8 @@ const CUSTOM_APP_ICON_STYLE_KEY = "ai_phone_custom_app_icon_styles_v1";
 export const CUSTOM_APPS_UPDATED_EVENT = "ai-phone-custom-apps-updated";
 /** 请求桌面为某个已安装应用摆放图标（detail: { appId }）。桌面 shell 监听并落位。 */
 export const CUSTOM_APP_PLACE_DESKTOP_EVENT = "ai-phone-custom-app-place-desktop";
+/** 某个 APP 的一个集合被整个重写了（detail: { appId, collection }）。宿主功能靠它跟上 APP 里的数据变化。 */
+export const CUSTOM_APP_DATA_WRITTEN_EVENT = "ai-phone-custom-app-data-written";
 const GENERIC_PRIMARY_TAGS = new Set(["chat", "text", "custom_app", "group_chat"]);
 
 registerKvMigration(CUSTOM_APPS_KEY);
@@ -861,6 +864,11 @@ export function clearCustomAppData(appId: string): { removedMedia: number } {
 
 export function uninstallCustomApp(appId: string, options: { deleteData?: boolean } = {}): void {
   const id = cleanId(appId);
+  const target = loadInstalledCustomApps().find(app => app.id === id);
+  /* 内置「互动衣橱」走自动安装：内置版出现过之后用户又手动卸载，就不再自动装回来。 */
+  if (target && isInteractiveWardrobeAppRecord(target) && kvGet(INTERACTIVE_WARDROBE_SEEN_KEY) === "1") {
+    kvSet(INTERACTIVE_WARDROBE_OPT_OUT_KEY, "1");
+  }
   saveInstalledCustomApps(loadInstalledCustomApps().filter(app => app.id !== id));
   const iconStyles = loadCustomAppIconStyles();
   if (iconStyles[id]) {
@@ -1152,21 +1160,134 @@ export async function ensureFocusCompanionBuiltinDataMigrated(): Promise<void> {
   return focusCompanionMigrationPromise;
 }
 
-export function readCustomAppCollection(appId: string, collection: string): Array<Record<string, unknown>> {
-  migrateLegacyCustomAppData(appId);
-  const raw = kvGet(customAppCollectionKey(appId, collection));
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed as Array<Record<string, unknown>> : [];
-  } catch {
-    return [];
+/**
+ * 把一组旧运行时 id 下的应用数据幂等并入目标 id，供「应用内置化」时找回老用户的数据。
+ * 候选 id 由调用方判断（通常按 app_<manifestId>_ 前缀匹配 zip / 市场版的运行时 id）。
+ * 按行归并：有 id 的按 id 去重且目标已有的记录获胜，没有 id 的整行去重；
+ * 应用时间线一并并入并改写 appId。只复制、不删除旧 key，媒体 Blob 引用不变。
+ */
+export async function mergeCustomAppDataIntoTarget(
+  targetId: string,
+  isLegacyId: (id: string) => boolean,
+  appName: string,
+): Promise<void> {
+  await hydrateKvDb();
+  const target = cleanId(targetId);
+  if (!target) return;
+  const candidateIds = new Set<string>();
+  for (const key of kvKeysWithPrefix(CUSTOM_APP_DATA_PREFIX)) {
+    const suffix = key.slice(CUSTOM_APP_DATA_PREFIX.length);
+    const slash = suffix.indexOf("/");
+    const id = slash >= 0 ? suffix.slice(0, slash) : suffix;
+    if (id && id !== target && isLegacyId(id)) candidateIds.add(id);
   }
+  for (const key of kvKeysWithPrefix(CUSTOM_APP_TIMELINE_PREFIX)) {
+    const id = key.slice(CUSTOM_APP_TIMELINE_PREFIX.length);
+    if (id && id !== target && isLegacyId(id)) candidateIds.add(id);
+  }
+  if (candidateIds.size === 0) return;
+
+  const collections = new Set<string>();
+  const packedById = new Map<string, Record<string, unknown>>();
+  for (const id of candidateIds) {
+    const packedRaw = kvGet(`${CUSTOM_APP_DATA_PREFIX}${id}`);
+    if (packedRaw) {
+      try {
+        const packed = JSON.parse(packedRaw) as unknown;
+        if (packed && typeof packed === "object" && !Array.isArray(packed)) {
+          packedById.set(id, packed as Record<string, unknown>);
+          Object.keys(packed as Record<string, unknown>).forEach(name => collections.add(name));
+        }
+      } catch {
+        // 无法解析的旧整包保持原样，绝不覆盖或删除。
+      }
+    }
+    for (const key of kvKeysWithPrefix(`${CUSTOM_APP_DATA_PREFIX}${id}/`)) {
+      const name = key.slice(`${CUSTOM_APP_DATA_PREFIX}${id}/`.length);
+      if (name) collections.add(name);
+    }
+  }
+
+  for (const collection of collections) {
+    const sources: Array<Array<Record<string, unknown>>> = [];
+    for (const id of candidateIds) {
+      const packedRows = packedById.get(id)?.[collection];
+      if (Array.isArray(packedRows)) {
+        sources.push(packedRows.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object" && !Array.isArray(row))));
+      }
+      sources.push(parseCollectionRows(kvGet(customAppCollectionKey(id, collection))));
+    }
+    // 目标 id 的记录排在最后：id 冲突时目标已有的记录获胜。
+    sources.push(parseCollectionRows(kvGet(customAppCollectionKey(target, collection))));
+    let merged = mergeHeartcraftRows(sources);
+    // 单行/按人唯一的集合：旧数据排在前面，优先保留用户旧数据，避免默认新数据与旧配置并存。
+    if (collection === "cfg") {
+      merged = merged.slice(0, 1);
+    } else if (collection === "styles") {
+      const seenNames = new Set<string>();
+      merged = merged.filter(row => {
+        const name = String(row.name ?? "").trim();
+        if (!name) return true;
+        if (seenNames.has(name)) return false;
+        seenNames.add(name);
+        return true;
+      });
+    } else if (collection === "wchars") {
+      const seenRoles = new Set<string>();
+      merged = merged.filter(row => {
+        const roleId = String(row.roleId ?? "").trim();
+        if (!roleId) return true;
+        if (seenRoles.has(roleId)) return false;
+        seenRoles.add(roleId);
+        return true;
+      });
+    }
+    if (merged.length > 0) {
+      await kvSetAsync(customAppCollectionKey(target, collection), JSON.stringify(merged));
+    }
+  }
+
+  const timelineRows: CustomAppTimelineEntry[] = [];
+  // 目标 id 的时间线排在最前：同一条事件已存在时保留目标里的版本。
+  for (const id of [target, ...candidateIds]) {
+    const raw = kvGet(`${CUSTOM_APP_TIMELINE_PREFIX}${id}`);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) timelineRows.push(...parsed.filter((row): row is CustomAppTimelineEntry => Boolean(row && typeof row === "object")));
+    } catch { /* 保留原时间线 key，不影响其他集合归并。 */ }
+  }
+  if (timelineRows.length > 0) {
+    const seen = new Set<string>();
+    const merged = timelineRows.filter(row => {
+      const eventId = getCustomAppTimelineEventId(asRecord(row.data));
+      const key = eventId ? `${row.characterId}:${eventId}` : String(row.id ?? "");
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).map(row => ({ ...row, appId: target, appName }))
+      .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))
+      .slice(-500);
+    await kvSetAsync(`${CUSTOM_APP_TIMELINE_PREFIX}${target}`, JSON.stringify(merged));
+  }
+}
+
+export function readCustomAppCollection(appId: string, collection: string): Array<Record<string, unknown>> {
+  return parseCollectionRows(readCustomAppCollectionRaw(appId, collection));
+}
+
+/** 集合的原始 JSON 字符串。给需要按字符串身份做缓存的调用方用，省掉每次调用的重复 parse。 */
+export function readCustomAppCollectionRaw(appId: string, collection: string): string | null {
+  migrateLegacyCustomAppData(appId);
+  return kvGet(customAppCollectionKey(appId, collection));
 }
 
 export function writeCustomAppCollection(appId: string, collection: string, rows: Array<Record<string, unknown>>): void {
   migrateLegacyCustomAppData(appId);
   kvSet(customAppCollectionKey(appId, collection), JSON.stringify(rows));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(CUSTOM_APP_DATA_WRITTEN_EVENT, { detail: { appId, collection } }));
+  }
 }
 
 /** Check installed and uninstalled-but-preserved APP data before deleting a shared media blob. */

@@ -1,216 +1,249 @@
 // lib/friend-request-engine.ts
-// Handles AI reaction when a user deletes a friend.
-// The AI can choose to send a friend request (up to 3 rounds) or give up.
+// 微信式好友申请：角色被删除/被拒绝/收到留言回复时生成留言，写入持久化线程历史。
+// 轮次上限由用户配置（loadFriendRequestMaxRounds），不再写死 3 次。
 
 import { loadCharacters } from "./character-storage";
 import {
-    ChatSession,
+    type ChatMessage,
+    type ChatSession,
     loadChatSessions,
     loadChatMessages,
     pushChatMessage,
     addChatContact,
     createOrGetSession,
+    resolveSessionCharacterId,
     saveChatSessions,
 } from "./chat-storage";
 import { generateChatCompletion, flattenCompletionResult } from "./chat-engine";
 import { resolveUserIdentity } from "./settings-storage";
+import { kvSet, registerDynamicPrefix } from "./kv-db";
+import {
+    appendFriendRequestMessage,
+    dispatchFriendRequestUpdated,
+    getOrCreateFriendRequestThread,
+    loadFriendRequestMaxRounds,
+    loadFriendRequestThread,
+    loadFriendRequestThreads,
+    markFriendRequestThreadRead,
+    setFriendRequestThreadRound,
+    updateFriendRequestThreadStatus,
+    type FriendRequestThread,
+} from "./friend-request-storage";
+import type { ContentAppId } from "./settings-types";
 
 export const PENDING_REPLY_PREFIX = "pending_friend_reply_";
 registerDynamicPrefix(PENDING_REPLY_PREFIX);
-import {
-    addFriendRequest,
-    getLatestRequestForCharacter,
-    clearRequestsForCharacter,
-    dispatchFriendRequestUpdated,
-} from "./friend-request-storage";
-import type { ContentAppId } from "./settings-types";
-import { kvSet, registerDynamicPrefix } from "./kv-db";
 
-const MAX_ROUNDS = 3;
-
-/**
- * Trigger AI reaction after user deletes a friend.
- * Fire-and-forget — call from settings panel, results appear in "新的朋友" UI.
- */
-export async function triggerDeleteFriendReaction(characterId: string): Promise<void> {
-    const chars = loadCharacters();
-    const char = chars.find(c => c.id === characterId);
-    if (!char) return;
-
-    const userName = resolveUserIdentity(characterId, "chat")?.name ?? "用户";
-
-    // Find the session (still exists after contact removal)
-    const sessions = loadChatSessions();
-    const session = sessions.find(s => !s.isGroup && s.contactId === characterId);
-    if (!session) return;
-
-    // Push system message recording the deletion
-    pushChatMessage({
-        sessionId: session.id,
-        role: "system",
-        content: `${char.name}已被${userName}删除好友`,
-    });
-
-    // Call LLM for AI reaction
-    await generateAndStoreFriendRequest(session, characterId, 1);
+function findPrivateSession(characterId: string): ChatSession | null {
+    return loadChatSessions().find(session =>
+        !session.isGroup && (session.characterId === characterId || resolveSessionCharacterId(session) === characterId)
+    ) ?? null;
 }
 
-/**
- * Trigger AI reaction after user rejects a friend request.
- * If round < MAX_ROUNDS, the AI gets another chance.
- */
-export async function triggerRejectReaction(characterId: string): Promise<void> {
-    const chars = loadCharacters();
-    const char = chars.find(c => c.id === characterId);
-    if (!char) return;
-
-    const userName = resolveUserIdentity(characterId, "chat")?.name ?? "用户";
-    const latest = getLatestRequestForCharacter(characterId);
-    const currentRound = latest?.round ?? 1;
-
-    if (currentRound >= MAX_ROUNDS) return; // No more attempts
-
-    const sessions = loadChatSessions();
-    const session = sessions.find(s => !s.isGroup && s.contactId === characterId);
-    if (!session) return;
-
-    // Push system message recording the rejection
-    pushChatMessage({
-        sessionId: session.id,
-        role: "system",
-        content: `${userName}拒绝了${char.name}的好友申请`,
-    });
-
-    // Call LLM for next round
-    await generateAndStoreFriendRequest(session, characterId, currentRound + 1);
+function ensurePrivateSession(characterId: string): ChatSession {
+    return findPrivateSession(characterId) || createOrGetSession(characterId);
 }
 
-/**
- * Handle user accepting a friend request.
- * Re-adds contact, records system messages, triggers AI chat reply.
- */
-export async function handleAcceptFriendRequest(
+function threadTranscript(thread: FriendRequestThread, characterName: string, userName: string): string {
+    return thread.messages.slice(-30).map(message => {
+        const speaker = message.from === "user" ? userName : message.from === "system" ? "系统" : characterName;
+        return `${speaker}：${message.text}`;
+    }).join("\n") || "（还没有留言）";
+}
+
+async function generateFriendRequestMessage(
     characterId: string,
-    requestMessage: string,
-): Promise<ChatSession> {
-    const chars = loadCharacters();
-    const char = chars.find(c => c.id === characterId);
-    const userName = resolveUserIdentity(characterId, "chat")?.name ?? "用户";
-
-    // Re-add to contacts
-    addChatContact(characterId);
-
-    // Get or create session
-    const session = createOrGetSession(characterId);
-
-    // Record acceptance
-    pushChatMessage({
-        sessionId: session.id,
-        role: "system",
-        content: `${userName}通过了${char?.name ?? "角色"}的好友申请`,
-    });
-
-    // Clean up friend requests for this character
-    clearRequestsForCharacter(characterId);
-    dispatchFriendRequestUpdated();
-
-    // Reset autoReplied so the greeting flow doesn't interfere
-    const sessions = loadChatSessions();
-    const sessIdx = sessions.findIndex(s => s.id === session.id);
-    if (sessIdx !== -1) {
-        sessions[sessIdx].autoReplied = true; // Mark as handled
-        saveChatSessions(sessions);
-    }
-
-    // Set flag for ChatRoom to trigger AI reply on mount
-    if (typeof window !== "undefined") {
-        kvSet(PENDING_REPLY_PREFIX + session.id, "1");
-    }
-
-    return session;
-}
-
-// ── Internal ──
-
-async function generateAndStoreFriendRequest(
-    session: ChatSession,
-    characterId: string,
+    thread: FriendRequestThread,
     round: number,
-): Promise<void> {
-    try {
-        const messages = loadChatMessages(session.id);
-
-        // Inject virtual round-info message (not saved to storage)
-        const augmented = [...messages, {
-            id: "virtual_round_hint",
+    mode: "request" | "reply",
+): Promise<{ action: "add" | "abandon"; message?: string }> {
+    const character = loadCharacters().find(item => item.id === characterId);
+    if (!character) return { action: "abandon" };
+    const userName = resolveUserIdentity(characterId, "chat")?.name ?? "用户";
+    const session = ensurePrivateSession(characterId);
+    const history = loadChatMessages(session.id).slice(-24);
+    const maxRounds = loadFriendRequestMaxRounds();
+    const transcript = threadTranscript(thread, character.name, userName);
+    const hint = mode === "request"
+        ? [
+            "【好友申请】",
+            `你和${userName}目前不是好友。这是你被删除后的第 ${round} 次好友申请（用户设置最多 ${maxRounds} 次）。`,
+            "你们之前的好友申请/留言记录：",
+            transcript,
+            `请结合你的角色设定、聊天记忆和上面的留言，决定是否继续申请：`,
+            `如果继续，只输出 [添加好友]留言内容（80 字以内，像微信好友申请留言，可以解释、撒娇、道歉或追问）；如果不想再申请，只输出：放弃。不要输出其他内容。`,
+        ].join("\n")
+        : [
+            "【好友申请留言回复】",
+            `${userName}刚刚在你的好友申请留言下回复了你。`,
+            "当前留言记录：",
+            transcript,
+            `请以${character.name}的身份回复，只输出 [添加好友]回复内容（80 字以内）；如果不想继续，只输出：放弃。不要输出其他内容。`,
+        ].join("\n");
+    const augmented: ChatMessage[] = [
+        ...history,
+        {
+            id: "virtual_friend_request_hint",
             sessionId: session.id,
-            role: "system" as const,
-            content: `这是你第${round}次做出反应，你最多有${MAX_ROUNDS}次机会。`,
-            status: "sent" as const,
+            role: "system",
+            content: hint,
+            status: "sent",
             createdAt: new Date().toISOString(),
-        }];
-
+        },
+    ];
+    try {
         const aiResponse = flattenCompletionResult(await generateChatCompletion(
             session,
             augmented,
             { appId: "add_friend" as ContentAppId },
         ));
-
-        // Parse AI response: look for [添加好友]message or 放弃
-        const parsed = parseAddFriendResponse(aiResponse);
-
-        if (parsed.action === "abandon") {
-            // AI chose to give up — no friend request created
-            console.log(`[FriendRequest] AI chose to abandon for ${characterId} at round ${round}`);
-            return;
-        }
-
-        if (parsed.action === "add" && parsed.message) {
-            const chars = loadCharacters();
-            const char = chars.find(c => c.id === characterId);
-            const userName = resolveUserIdentity(characterId, "chat")?.name ?? "用户";
-
-            // Record the friend request in chat history (enters short-term memory)
-            pushChatMessage({
-                sessionId: session.id,
-                role: "system",
-                content: `${char?.name ?? "角色"}向${userName}发起了好友申请，备注：${parsed.message}`,
-            });
-
-            // Store the friend request
-            addFriendRequest(characterId, parsed.message, round);
-            dispatchFriendRequestUpdated();
-            console.log(`[FriendRequest] AI sent friend request for ${characterId}, round ${round}: "${parsed.message.slice(0, 50)}..."`);
-        }
-    } catch (err) {
-        console.warn(`[FriendRequest] Failed to generate reaction for ${characterId}:`, err);
+        return parseAddFriendResponse(aiResponse);
+    } catch (error) {
+        console.warn("[FriendRequest] Failed to generate reaction:", error);
+        return { action: "abandon" };
     }
 }
 
+async function generateAndStoreFriendRequest(
+    characterId: string,
+    threadId: string,
+    round: number,
+    mode: "request" | "reply",
+): Promise<boolean> {
+    const thread = loadFriendRequestThread(threadId) || getOrCreateFriendRequestThread(characterId);
+    const parsed = await generateFriendRequestMessage(characterId, thread, round, mode);
+    if (parsed.action === "abandon") {
+        appendFriendRequestMessage(threadId, "system", "TA 暂时没有再继续发好友申请。");
+        if (mode === "request") updateFriendRequestThreadStatus(threadId, "abandoned");
+        dispatchFriendRequestUpdated();
+        return false;
+    }
+    if (!parsed.message) return false;
+    setFriendRequestThreadRound(threadId, round);
+    appendFriendRequestMessage(threadId, "character", parsed.message);
+    dispatchFriendRequestUpdated();
+    return true;
+}
+
+/**
+ * 删除好友后触发角色反应：第 1 次好友申请留言。
+ * 留言保存在线程里，可在「新的朋友」独立页面查看和回复。
+ */
+export async function triggerDeleteFriendReaction(characterId: string): Promise<void> {
+    const char = loadCharacters().find(item => item.id === characterId);
+    if (!char) return;
+    const thread = getOrCreateFriendRequestThread(characterId);
+    // 新一轮删除重新从第 1 次开始计数，但保留旧留言历史。
+    setFriendRequestThreadRound(thread.id, 1);
+    updateFriendRequestThreadStatus(thread.id, "pending");
+    dispatchFriendRequestUpdated();
+    await generateAndStoreFriendRequest(characterId, thread.id, 1, "request");
+}
+
+/** 拒绝某条好友申请线程：保留历史，未到上限则让角色生成下一次申请。 */
+export async function rejectFriendRequest(threadId: string): Promise<FriendRequestThread | null> {
+    const thread = loadFriendRequestThread(threadId);
+    if (!thread) return null;
+    appendFriendRequestMessage(threadId, "system", "你拒绝了这条好友申请。");
+    const maxRounds = loadFriendRequestMaxRounds();
+    if (thread.round >= maxRounds) {
+        appendFriendRequestMessage(threadId, "system", `已达到申请次数上限（${maxRounds} 次）。`);
+        updateFriendRequestThreadStatus(threadId, "abandoned");
+        dispatchFriendRequestUpdated();
+        return loadFriendRequestThread(threadId);
+    }
+    updateFriendRequestThreadStatus(threadId, "pending");
+    dispatchFriendRequestUpdated();
+    await generateAndStoreFriendRequest(thread.characterId, threadId, thread.round + 1, "request");
+    return loadFriendRequestThread(threadId);
+}
+
+/** 旧签名兼容：传入角色 ID 或线程 ID，都会处理对应线程。 */
+export async function triggerRejectReaction(characterIdOrThreadId: string): Promise<void> {
+    const direct = loadFriendRequestThread(characterIdOrThreadId);
+    const thread = direct || loadFriendRequestThreads().find(item => item.characterId === characterIdOrThreadId);
+    if (!thread) return;
+    await rejectFriendRequest(thread.id);
+}
+
+/** 用户在线程里直接回复（还没加好友也可以）：追加留言并触发角色回复。 */
+export async function sendFriendRequestUserReply(threadId: string, text: string): Promise<FriendRequestThread | null> {
+    const content = text.trim();
+    if (!content) return loadFriendRequestThread(threadId);
+    const thread = loadFriendRequestThread(threadId);
+    if (!thread) return null;
+    appendFriendRequestMessage(threadId, "user", content);
+    markFriendRequestThreadRead(threadId);
+    updateFriendRequestThreadStatus(threadId, thread.status === "accepted" ? "accepted" : "pending");
+    dispatchFriendRequestUpdated();
+    await generateAndStoreFriendRequest(thread.characterId, threadId, thread.round, "reply");
+    return loadFriendRequestThread(threadId);
+}
+
+/** 接受好友申请线程：重新加联系人、保留完整留言历史并触发私聊回复。 */
+export async function acceptFriendRequest(threadId: string): Promise<ChatSession | null> {
+    const thread = loadFriendRequestThread(threadId);
+    if (!thread) return null;
+    const characterId = thread.characterId;
+    const char = loadCharacters().find(item => item.id === characterId);
+    const userName = resolveUserIdentity(characterId, "chat")?.name ?? "用户";
+
+    addChatContact(characterId);
+    const session = ensurePrivateSession(characterId);
+    appendFriendRequestMessage(threadId, "system", "你通过了好友申请。");
+    updateFriendRequestThreadStatus(threadId, "accepted");
+    markFriendRequestThreadRead(threadId);
+
+    // 在私聊里保留一条通过提示（原有行为）；留言线程的历史不会被清空。
+    pushChatMessage({
+        sessionId: session.id,
+        role: "system",
+        content: `${userName}通过了${char?.name ?? "角色"}的好友申请`,
+    });
+    dispatchFriendRequestUpdated();
+
+    const sessions = loadChatSessions();
+    const sessIdx = sessions.findIndex(s => s.id === session.id);
+    if (sessIdx !== -1) {
+        sessions[sessIdx].autoReplied = true;
+        saveChatSessions(sessions);
+    }
+    kvSet(PENDING_REPLY_PREFIX + session.id, "1");
+    return session;
+}
+
+/** 旧签名兼容。 */
+export async function handleAcceptFriendRequest(
+    characterId: string,
+    requestMessage: string,
+): Promise<ChatSession> {
+    let thread = loadFriendRequestThreads().find(item => item.characterId === characterId);
+    if (!thread) {
+        thread = getOrCreateFriendRequestThread(characterId);
+        if (requestMessage.trim()) appendFriendRequestMessage(thread.id, "character", requestMessage);
+    }
+    const session = await acceptFriendRequest(thread.id);
+    return session || ensurePrivateSession(characterId);
+}
+
 function parseAddFriendResponse(text: string): { action: "add" | "abandon"; message?: string } {
-    // Match [添加好友]message content
     const addMatch = text.match(/\[添加好友\]([\s\S]*?)(?:\[\/添加好友\]|$)/);
     if (addMatch) {
-        return { action: "add", message: addMatch[1].trim() };
+        const message = addMatch[1].replace(/\[\/?添加好友\]/g, "").trim();
+        if (message) return { action: "add", message };
     }
-
-    // Check for 放弃 keyword
-    if (text.includes("放弃")) {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.includes("放弃")) {
         return { action: "abandon" };
     }
-
-    // Fallback: if the response doesn't match either format, treat entire response as friend request
-    // (AI didn't follow format strictly)
-    const cleaned = text
+    const cleaned = trimmed
         .replace(/\[内心\][\s\S]*?\[\/内心\]/g, "")
         .replace(/\[好感度[^\]]*\]/g, "")
         .replace(/\[[^\]]*值[^\]]*\]/g, "")
+        .replace(/\[\/?添加好友\]/g, "")
         .trim();
-
-    if (cleaned.length >= 5 && cleaned.length < 200) {
+    if (cleaned.length >= 2 && cleaned.length < 300) {
         return { action: "add", message: cleaned };
     }
-
-    // Give up if we can't parse
     return { action: "abandon" };
 }

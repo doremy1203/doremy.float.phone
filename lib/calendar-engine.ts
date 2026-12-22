@@ -179,7 +179,7 @@ async function resolveCalendarAssemblerInput(
     throw new Error("日历目标不存在。");
   }
 
-  const memConfig = loadMemoryConfig();
+  const memConfig = loadMemoryConfig(ownerType === "character" ? ownerId : undefined);
   let coreMemories = "";
   let longTermMemories = "";
   let recentBlocks: import("./short-term-assembler").RecentBlock[] = [];

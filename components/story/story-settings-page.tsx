@@ -86,6 +86,8 @@ function normalizeSettings(value: StoryCharacterSettings, repo: StorySchemeRepos
     minChars: value.minChars ?? 800,
     maxChars: value.maxChars ?? 1500,
     userPerspective: value.userPerspective || "second",
+    storyHistoryMode: value.storyHistoryMode === "memory" ? "memory" : "raw",
+    storyHistoryTokenBudget: Math.round(Math.min(1_000_000, Math.max(0, Number(value.storyHistoryTokenBudget) || 0))),
     // 启用选择超出仓库范围时回落：旧 id → 按旧文风名匹配 → 首个方案
     activeProseStyleSchemeId: repo.proseStyleSchemes.some((item) => item.id === value.activeProseStyleSchemeId)
       ? value.activeProseStyleSchemeId
@@ -155,6 +157,41 @@ function ProseStyleEditor({
         />
       ) : null}
     </div>
+  );
+}
+
+function StoryHistoryBudgetInput({ value, onCommit }: { value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+  const commitDraft = () => {
+    const parsed = draft.trim() === "" ? 0 : Number(draft);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const next = Math.min(1_000_000, Math.max(0, Math.trunc(parsed)));
+    onCommit(next);
+    setDraft(String(next));
+  };
+  return (
+    <label>
+      <span>完整原文 Token 上限（0 = 不限制）</span>
+      <input
+        type="number"
+        min={0}
+        max={1000000}
+        step={1000}
+        inputMode="numeric"
+        value={draft}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); commitDraft(); }}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+      />
+    </label>
   );
 }
 
@@ -625,6 +662,19 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
             <CharLimitInput label="最多字数" value={normalized.maxChars ?? 1500} onCommit={(maxChars) => patchSettings({ maxChars })} />
           </div>
           <label className="story-settings-field"><span>用户人称</span><select value={normalized.userPerspective} onChange={(event) => patchSettings({ userPerspective: event.target.value as StoryCharacterSettings["userPerspective"] })}><option value="second">第二人称“你”</option><option value="third">第三人称“TA”</option><option value="username">使用用户名“{props.userName}”</option></select></label>
+          <label className="story-settings-field">
+            <span>剧情历史注入方式</span>
+            <select value={normalized.storyHistoryMode || "raw"} onChange={(event) => patchSettings({ storyHistoryMode: event.target.value === "memory" ? "memory" : "raw" })}>
+              <option value="raw">完整原文（推荐）</option>
+              <option value="memory">记忆压缩（按短期/长期/核心记忆）</option>
+            </select>
+          </label>
+          <p className="story-settings-note">完整原文会保留当前分线历史消息的完整正文，不再被全局短期记忆截断值裁掉；剧情摘要仍进入项目统一的短期时间轴、长期记忆和核心记忆。多人剧情的其他角色记忆仍按下方注入开关与条数去重注入。</p>
+          {(normalized.storyHistoryMode || "raw") === "raw" && (
+            <div className="story-number-grid">
+              <StoryHistoryBudgetInput value={normalized.storyHistoryTokenBudget ?? 0} onCommit={(storyHistoryTokenBudget) => patchSettings({ storyHistoryTokenBudget })} />
+            </div>
+          )}
           <ProseStyleEditor schemes={repo.proseStyleSchemes} activeId={normalized.activeProseStyleSchemeId!} onChange={(proseStyleSchemes, activeProseStyleSchemeId) => { patchRepo({ proseStyleSchemes }); patchSettings({ activeProseStyleSchemeId }); }} />
         </SettingCard>
 

@@ -82,6 +82,14 @@ export function PhoneResourcesApp({ onClose, onNotice, initialPage }: { onClose:
         setMemoryView("detail");
     };
 
+    // 记忆设置页内切换角色只更新当前角色，不跳转到详情页。
+    const handleSelectConfigChar = (charId: string) => {
+        const chars = loadCharacters();
+        const char = chars.find(c => c.id === charId);
+        setMemoryCharId(charId);
+        setMemoryCharName(char?.name ?? "");
+    };
+
     const title = currentPage === "main" ? "资源库"
         : currentPage === "memory"
             ? (memoryView === "settings" ? "记忆设置"
@@ -159,6 +167,7 @@ export function PhoneResourcesApp({ onClose, onNotice, initialPage }: { onClose:
                         view={memoryView}
                         selectedCharId={memoryCharId}
                         onSelectChar={handleSelectChar}
+                        onSelectConfigChar={handleSelectConfigChar}
                         onNotice={onNotice}
                         filterOpen={memoryFilterOpen}
                         onFilterOpenChange={handleMemoryFilterOpenChange}
