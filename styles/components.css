@@ -3116,6 +3116,47 @@
   right: 24px;
 }
 
+.chat-info-menu .menu-item.offline-history-policy-item {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+
+.chat-info-menu .menu-item.offline-history-policy-item .menu-label-group {
+  flex: 1 1 150px;
+}
+
+.offline-history-counts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.offline-history-count-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--c-text);
+  font-size: calc(11px * var(--app-text-scale, 1));
+  white-space: nowrap;
+}
+
+.offline-history-count-input {
+  width: 48px;
+  height: 30px;
+  padding: 0 4px;
+  border: 1px solid var(--c-border, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+  background: var(--c-card-bg, #fff);
+  color: var(--c-text);
+  font-size: calc(12px * var(--app-text-scale, 1));
+  text-align: center;
+}
+
 .chat-info-icon {
   width: 36px;
   height: 36px;

@@ -146,6 +146,12 @@ assert.match(scenePrompt, /for \(const reply of prefix\)/, "queued scene context
 assert.match(shortTermAssembler, /options\?\.includeDirectChatEntries === false/, "life prompts must honor explicit exclusion of direct chat history");
 assert.match(shortTermAssembler, /const offlineDirectChatEntries = options\?\.includeDirectChatEntries === false\s*\?\s*\[\]/, "explicit direct-chat exclusion must cover offline direct-message timeline entries too");
 assert.doesNotMatch(shortTermAssembler, /const offlineDirectChatEntries = skipDirectChatEntries\s*\?\s*\[\]/, "online private chat must still receive offline direct summaries");
+const chatEngineSource = await read("../lib/chat-engine.ts");
+assert.match(chatEngineSource, /includeDirectChatEntries: options\?\.includeDirectChatEntries \?\? \(isOfflineMode \? true : undefined\)/, "online private chat must not pass explicit false for direct-chat entries");
+const offlineStorageSource = await read("../lib/chat-offline-storage.ts");
+assert.match(offlineStorageSource, /resolveSessionCharacterId\(session\) === characterId/, "offline projections must resolve legacy contactId sessions to canonical character IDs");
+assert.match(followUpService, /newestUserBeforeGenerate/, "idle reconnect must re-check newest user message after waiting for server generation");
+assert.match(followUpService, /backgroundAbortControllers\.set\(session\.id, backgroundController\)/, "idle reconnect must register its abort controller so a new user turn cancels the in-flight request");
 assert.match(shortTermAssembler, /participant\.activity !== "离开"/, "scene-level timeline memories must be limited to characters still present in that scene");
 assert.match(app, /savePendingLifeSceneTurns\(pendingSceneTurnsRef\.current\)/, "new queued scene turns must be persisted");
 assert.match(sceneTurnQueue, /life-scene-turn-queue-v1/, "scene turn queue must use a durable versioned storage key");

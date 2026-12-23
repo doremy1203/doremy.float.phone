@@ -1,4 +1,4 @@
-import { loadChatSessions } from "./chat-storage";
+import { loadChatSessions, resolveSessionCharacterId } from "./chat-storage";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { kvGet, kvKeysWithPrefix, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 
@@ -281,7 +281,8 @@ export function loadChatOfflineProjectionEntries(
     const sessions = loadChatSessions().filter((session) => {
         if (session.id === options?.excludeSessionId) return false;
         if (session.isGroup) return session.participantIds?.includes(characterId);
-        return session.contactId === characterId;
+        // 兼容新会话（characterId 字段）和旧会话（contactId 可能是 contact_xxx 而不是角色 ID）。
+        return resolveSessionCharacterId(session) === characterId;
     });
 
     const entries: ChatOfflineProjectionEntry[] = [];

@@ -71,6 +71,7 @@ import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memo
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { prepareShortTermContext } from "./short-term-assembler";
+import { shouldPreserveOfflineHistory } from "./offline-prompt-builder";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
 import { formatToolsForPrompt, formatToolSchema } from "./tool-prompt";
@@ -1978,12 +1979,15 @@ export async function buildChatPromptMessages(
     const historyForPromptExpanded = expandVisionImageHistoryForPrompt(historyForPrompt);
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         history: historyForPromptExpanded,
-        includeDirectChatEntries: options?.includeDirectChatEntries ?? isOfflineMode,
+        // 线上私聊：不传 false，否则会被当成“显式排除所有私聊/线下摘要”；
+        // assembler 会按 appId=chat 跳过已在 history 里的线上 direct 条目，同时保留线下摘要。
+        includeDirectChatEntries: options?.includeDirectChatEntries ?? (isOfflineMode ? true : undefined),
         includeTimeline: options?.isolatedPromptContext !== true,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
-        // 线下“原文”模式保留已选最近 N 轮的完整正文；线上聊天等时间线事件仍按短期记忆预算注入。
-        preserveHistory: isOfflineMode && session.offlineHistoryMode !== "summary",
+        // 线下双拼历史保留用户选定的“最近原文 + 更早摘要”，不再让短期预算把已选条数裁掉；
+        // 线上聊天等时间线事件仍按短期记忆预算注入。
+        preserveHistory: isOfflineMode && shouldPreserveOfflineHistory(session),
         promptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(

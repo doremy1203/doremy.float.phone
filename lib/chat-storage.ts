@@ -88,10 +88,14 @@ export type ChatSession = {
      * 关掉就只调一次 API，那一轮没摘要（不进短期记忆的事件流）。按次计费的接口想省一半调用时关它。
      */
     offlineSummaryRetry?: boolean;
-    /** 线下历史注入方式：raw=保留完整原文（默认），summary=只注入每轮 summary。 */
+    /** @deprecated 旧版线下历史注入方式；新会话改用下面两个双拼条数字段。 */
     offlineHistoryMode?: "raw" | "summary";
-    /** 线下历史最多注入最近多少轮（原文/摘要模式都生效）；0 = 不传，未设置默认 10 轮。 */
+    /** @deprecated 旧版线下历史总轮数上限；新会话改用下面两个双拼条数字段。 */
     offlineHistoryLimit?: number;
+    /** 线下历史最近多少轮传完整原文（0 = 不传原文，未设置默认 2 轮）。 */
+    offlineRawHistoryCount?: number;
+    /** 原文轮次之前再注入多少轮摘要（0 = 不传更早摘要，未设置默认 8 轮）。 */
+    offlineSummaryHistoryCount?: number;
     /**
      * 角色专属提示音（私聊聊天信息里设置）。按种类覆盖全局聊天信息里的同名配置：
      * 会话里显式设置的字段优先，其余（音频来源、子开关等）继承全局；群聊暂无设置入口。

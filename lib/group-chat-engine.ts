@@ -69,6 +69,7 @@ import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memo
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { prepareShortTermContext, prepareGroupShortTermContext } from "./short-term-assembler";
+import { shouldPreserveOfflineHistory } from "./offline-prompt-builder";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { getCustomStickerExample, loadCustomStickers } from "./custom-sticker-storage";
 import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-directives";
@@ -396,8 +397,8 @@ async function buildGroupChatPromptMessages(
         excludeGroupSessionId: isOfflineMode ? undefined : session.id,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         includeNativeToolHistory: usesNativeActions,
-        // 线下“原文”模式保留已选最近 N 轮的完整正文；数量限制在 buildOfflinePromptHistory 中完成。
-        preserveHistory: isOfflineMode && session.offlineHistoryMode !== "summary",
+        // 线下双拼历史保留用户选定的“最近原文 + 更早摘要”；数量限制在 buildOfflinePromptHistory 中完成。
+        preserveHistory: isOfflineMode && shouldPreserveOfflineHistory(session),
         promptTimestampOptions: groupPromptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(

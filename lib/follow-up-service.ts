@@ -722,6 +722,8 @@ async function awaitServerGenerated(
 async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
     idleReconnectFiringSet.add(rule.id);
     let turn: TurnHandle | null = null;
+    let backgroundController: AbortController | null = null;
+    let abortFromTurn: (() => void) | null = null;
     try {
         const session = loadChatSessions().find(s => s.id === rule.sessionId);
         if (!session || session.isGroup || resolveSessionCharacterId(session) !== rule.characterId) return;
@@ -742,6 +744,16 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         }
         if (turn.signal.aborted || !turn.isCurrent()) return;
 
+        // 等待服务端结果期间用户可能已经回来发了消息；此时必须放弃冷场重连，
+        // 既不能把新消息带进主动提示词白白调用一次模型，也不能让迟到结果覆盖正常对话。
+        const newestUserBeforeGenerate = [...loadChatMessages(session.id)].reverse().find(message => message.role === "user");
+        if (isBackgroundGenerationCancelled(session.id)
+            || !newestUserBeforeGenerate
+            || Date.parse(newestUserBeforeGenerate.createdAt) > lastUserAt) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
+            return;
+        }
+
         // 服务端没交付（无订阅 / 没跑成 / 宽限期到了），本地接手这次生成。
         // 先撤销服务端同规则排队任务；生成成功后才记连发次数。
         void cancelBailoutPrefix(`idle:${rule.id}:`);
@@ -749,6 +761,10 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         const latestMessages = loadChatMessages(session.id);
         const elapsedMinutes = Math.max(1, Math.round((Date.now() - lastUserAt) / 60000));
 
+        backgroundController = new AbortController();
+        abortFromTurn = () => backgroundController?.abort();
+        turn.signal.addEventListener("abort", abortFromTurn, { once: true });
+        backgroundAbortControllers.set(session.id, backgroundController);
         backgroundGeneratingSessions.add(session.id);
         window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
 
@@ -758,11 +774,11 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
             {
                 appTags: ["chat", "text", "idle_wake"],
                 timedWakeElapsedMinutes: elapsedMinutes,
-                signal: turn.signal,
+                signal: backgroundController.signal,
             },
         );
 
-        if (isBackgroundGenerationCancelled(session.id) || turn.signal.aborted || !turn.isCurrent()) {
+        if (isBackgroundGenerationCancelled(session.id) || backgroundController.signal.aborted || turn.signal.aborted || !turn.isCurrent()) {
             const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
             const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
             if (suppressed) void armIdleReconnectBailout(suppressed);
@@ -794,13 +810,17 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         const refreshed = loadIdleReconnectRules().find(item => item.id === rule.id);
         if (refreshed) void armIdleReconnectBailout(refreshed);
     } catch (error: unknown) {
-        if (turn?.signal.aborted) {
+        if (turn?.signal.aborted || backgroundController?.signal.aborted || isBackgroundGenerationCancelled(rule.sessionId)) {
             window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
             return;
         }
         console.error("[IdleReconnect] Error:", error);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
     } finally {
+        if (abortFromTurn && turn) turn.signal.removeEventListener("abort", abortFromTurn);
+        if (backgroundController && backgroundAbortControllers.get(rule.sessionId) === backgroundController) {
+            backgroundAbortControllers.delete(rule.sessionId);
+        }
         turn?.end();
         backgroundGeneratingSessions.delete(rule.sessionId);
         cancelledBackgroundSessions.delete(rule.sessionId);
