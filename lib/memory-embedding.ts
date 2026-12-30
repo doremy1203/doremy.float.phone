@@ -4,6 +4,7 @@
 import type { ApiConfig } from "./settings-types";
 import type { MemoryEntry, MemorySearchResult } from "./memory-types";
 import { determineBaseUrl, buildRequestHeaders } from "./api-helpers";
+import { llmFetch } from "./llm-fetch";
 
 // ── Provider → Embedding Model Mapping ──
 
@@ -60,7 +61,7 @@ export async function generateEmbedding(
     const headers = buildRequestHeaders(apiConfig, baseUrl);
 
     try {
-        const res = await fetch(url, {
+        const res = await llmFetch(url, {
             method: "POST",
             headers,
             body: JSON.stringify({
