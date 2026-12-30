@@ -5,6 +5,7 @@
 //    绕过 opencode.ai 未开放浏览器 CORS 的问题。
 
 import type { LlmRequestPayload } from "./llm-provider-adapter";
+import { fetchViaSiteLlmProxy, llmFetch } from "./llm-fetch";
 
 export type FetchLlmPayloadOptions = {
     signal?: AbortSignal;
@@ -16,18 +17,15 @@ export function fetchLlmPayload(
 ): Promise<Response> {
     const bodyText = JSON.stringify(payload.body);
     if (payload.serverProxy) {
-        return fetch("/api/llm-proxy", {
+        return fetchViaSiteLlmProxy(payload.url, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                url: payload.url,
-                headers: payload.headers,
-                body: bodyText,
-            }),
+            headers: payload.headers,
+            body: bodyText,
             signal: options.signal,
         });
     }
-    return fetch(payload.url, {
+    // 直连被 CORS 拦掉时会自动回退到 /api/llm-proxy
+    return llmFetch(payload.url, {
         method: "POST",
         headers: payload.headers,
         body: bodyText,

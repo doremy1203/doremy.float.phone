@@ -27,7 +27,7 @@ Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互�
 
 | 模块 | 当前代码入口 | 使用与验证边界 |
 |---|---|---|
-| 聊天与角色 | `components/chat/*`、`lib/chat-engine.ts`、提示词与记忆相关 `lib/*` | 需要在应用中配置可用模型；生成质量和上下文效果受模型、提示词、用户数据影响 |
+| 聊天与角色 | `components/chat/*`、`lib/chat-engine.ts`、提示词与记忆相关 `lib/*` | 需要在应用中配置可用模型；生成质量和上下文效果受模型、提示词、用户数据影响。不返回 CORS 头的自定义/计划型模型网关，浏览器直连失败时会自动经本站 `/api/llm-proxy` 服务端转发（需要 Next 服务端运行；只转发 chat/completions、models、embeddings 等模型接口并拦截内网地址） |
 | 生活系统 | `components/life/life-engine-app.tsx`、`lib/life/*`、`supabase/functions/life-scheduler/index.ts` | 包含七日日程、场景、邀约、共同经历、观察和诊断；主动消息开关默认开启，但后台生成/通知依赖个人 Supabase 部署。前台与后台的让行规则见[云端生活日程说明](./docs/cloud-life-scheduler.md) |
 | 照片墙 | `components/photo-wall-app.tsx`、`components/photo-wall/*`、`lib/photo-wall-*.ts` | 包含画布、素材、贴纸/涂鸦、模板和导出逻辑；存储、性能、手势与导出效果需在目标浏览器/WebView 验证 |
 | 一起看 | `components/watch-together-app.tsx`、`lib/watch-resolver.ts`、`app/api/watch-resolver/*` | 包含链接处理、播放入口、观看记录、讨论和视频理解相关代码；第三方平台受登录态、风控、地区、DRM 和接口变化限制，不保证所有链接可解析 |

@@ -28,7 +28,8 @@
     "test:dsml": "node scripts/test-dsml-tool-calls.mjs",
     "test:stickers": "node scripts/test-sticker-pack-png.mjs",
     "test:wallet-planning": "node scripts/test-wallet-planning.mjs",
-    "test:playful-app-lock": "node scripts/test-playful-app-lock.mjs"
+    "test:playful-app-lock": "node scripts/test-playful-app-lock.mjs",
+    "test:llm-fetch": "node scripts/test-llm-fetch-fallback.mjs"
   },
   "dependencies": {
     "@gltf-transform/functions": "^4.4.1",

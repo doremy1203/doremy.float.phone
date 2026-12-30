@@ -25,6 +25,7 @@ import {
     type LlmToolCall,
 } from "./llm-provider-adapter";
 import { sendLLMToolStreamRequest, type LLMToolRequestResult } from "./chat-engine";
+import { llmFetch } from "./llm-fetch";
 
 function requireMascotApiConfig() {
     const apiConfig = resolveAuxiliaryApiConfig("mascotApiConfigId");
@@ -419,7 +420,7 @@ async function streamMascotProviderRequest(
     let reasoning = "";
 
     try {
-        const response = await fetch(request.url, {
+        const response = await llmFetch(request.url, {
             method: "POST",
             headers: request.headers,
             body: JSON.stringify(request.body),
@@ -567,7 +568,7 @@ async function callMascotText(
         await options?.callbacks?.onStreamFallback?.(formatErrorMessage(streamError));
 
         const request = buildProviderRequest(apiConfig, null, messages);
-        const response = await fetch(request.url, {
+        const response = await llmFetch(request.url, {
             method: "POST",
             headers: request.headers,
             body: JSON.stringify(request.body),
@@ -651,7 +652,7 @@ async function callMascotNative(
             await options?.callbacks?.onStreamFallback?.(formatErrorMessage(streamError));
 
             const fallbackRequest = buildProviderRequest(apiConfig, null, messages, { tools });
-            const response = await fetch(fallbackRequest.url, {
+            const response = await llmFetch(fallbackRequest.url, {
                 method: "POST",
                 headers: fallbackRequest.headers,
                 body: JSON.stringify(fallbackRequest.body),
